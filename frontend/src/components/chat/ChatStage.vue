@@ -246,13 +246,13 @@ async function onFileDrop(evt: DragEvent) {
 
     <section v-if="isMuseDm" class="flex max-h-44 min-h-14 items-stretch gap-2 overflow-x-auto border-b border-[#EAEAEF] bg-[#FAFAFA] px-3 py-2">
       <div class="flex w-24 shrink-0 flex-col justify-center border-r border-[#EAEAEF] pr-2 text-[11px] font-semibold text-[#52525B]">Muse 旁聊<span class="mt-0.5 font-normal text-[#A1A1AA]">{{ sideChats.length }} 个</span></div>
+      <button type="button" :disabled="sideChatBusy || sideChatLoading" class="flex h-9 shrink-0 self-center items-center gap-1 rounded-md border border-[#D4D4D8] bg-white px-2.5 text-xs font-medium text-[#27272A] hover:bg-[#F4F4F5] disabled:opacity-50" @click="createSideChat"><Plus class="h-3.5 w-3.5" />新建旁聊</button>
       <div class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
         <button v-for="item in sideChats" :key="item.session_id" type="button" :disabled="sideChatBusy" class="min-w-36 max-w-52 shrink-0 rounded-md border px-2.5 py-1.5 text-left disabled:opacity-50" :class="activeSideChatId === item.session_id ? 'border-[#18181B] bg-white shadow-sm' : 'border-[#EAEAEF] bg-white/60 hover:bg-white'" @click="chooseSideChat(item.session_id)">
           <span class="block truncate text-xs font-medium text-[#18181B]">{{ item.title }}</span>
           <span class="mt-0.5 block truncate text-[10px] text-[#71717A]">{{ item.snippet || '暂无消息' }}</span>
           <span class="mt-0.5 block truncate text-[9px] text-[#A1A1AA]">{{ item.updated_at_ms ? new Date(item.updated_at_ms).toLocaleString() : '' }}</span>
         </button>
-        <button type="button" :disabled="sideChatBusy || sideChatLoading" class="flex h-9 shrink-0 items-center gap-1 rounded-md border border-[#D4D4D8] bg-white px-2.5 text-xs font-medium text-[#27272A] hover:bg-[#F4F4F5] disabled:opacity-50" @click="createSideChat"><Plus class="h-3.5 w-3.5" />新建旁聊</button>
         <span v-if="!sideChats.length && !sideChatLoading" class="text-xs text-[#71717A]">创建一个旁聊开始聊天</span>
       </div>
     </section>
