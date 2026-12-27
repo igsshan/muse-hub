@@ -2,16 +2,18 @@
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Response
+from pydantic import BaseModel, Field
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.db import get_db
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import AppError, NotFoundError
 from app.models import Agent, AgentRun, ChannelMember, Message, User
 from app.realtime.hub import manager
 from app.routes.deps import bearer_scheme, require_admin
@@ -41,6 +43,55 @@ logger = logging.getLogger("muse.channels")
 router = APIRouter(
     prefix="/api/channels", tags=["channels"], dependencies=[Depends(require_admin)]
 )
+
+
+class SideChatCreate(BaseModel):
+    title: str = Field(default="Muse Hub 旁聊", min_length=1, max_length=80)
+
+
+class SideChatSelect(BaseModel):
+    session_id: str = Field(min_length=1, max_length=200)
+
+
+def _dm_agent_and_member(db: Session, channel_id: int):
+    channel = channel_service.get_channel(db, channel_id)
+    if channel.channel_type != "dm" or channel.dm_agent_id is None:
+        raise AppError("旁聊仅适用于 1v1 DM")
+    agent = db.get(Agent, channel.dm_agent_id)
+    if agent is None or agent.transport != "muse_direct":
+        raise AppError("旁聊仅支持 Muse 直连 Agent")
+    member = db.scalar(select(ChannelMember).where(
+        ChannelMember.channel_id == channel.id, ChannelMember.agent_id == agent.id
+    ))
+    if member is None:
+        member = ChannelMember(channel_id=channel.id, agent_id=agent.id, auto_reply=True)
+        db.add(member)
+        db.flush()
+    return channel, agent, member
+
+
+def _side_chat_message(event: dict, agent, channel_id: int) -> dict | None:
+    rich = muse_direct_client.rich_message(event)
+    if not rich or not str(rich.get("text") or "").strip():
+        return None
+    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    event_name = str(event.get("event_name") or "")
+    user_message = event_name == "message.user"
+    created_ms = event.get("occurred_at_ms") or event.get("display_text_updated_at_ms") or payload.get("display_text_updated_at_ms")
+    try:
+        created_at = datetime.fromtimestamp(float(created_ms) / 1000, tz=timezone.utc).isoformat() if created_ms else datetime.now(timezone.utc).isoformat()
+    except (TypeError, ValueError, OSError):
+        created_at = datetime.now(timezone.utc).isoformat()
+    seq = int(event.get("seq") or rich.get("seq") or 0)
+    return {
+        "id": -max(seq, 1), "channel_id": channel_id, "thread_id": None,
+        "sender_type": "human" if user_message else "agent",
+        "sender_id": None if user_message else agent.id,
+        "sender_name": str(payload.get("sender_name") or payload.get("author") or ("主人" if user_message else agent.handle)),
+        "msg_type": "chat", "content": rich["text"], "mentions": [], "task_id": None,
+        "hop_count": 0, "meta": {key: rich[key] for key in ("choices", "files", "card", "native_message_id") if rich.get(key)},
+        "created_at": created_at,
+    }
 
 
 def _channel_out(db: Session, channel) -> ChannelOut:
@@ -133,6 +184,52 @@ def list_messages(
     items = [_message_out(message) for message in messages]
     return {"data": {"items": items, "total": total, "page": page,
                      "page_size": page_size, "has_more": has_more}}
+
+
+@router.get("/{channel_id}/side-chats", response_model=Data[dict])
+def list_dm_side_chats(channel_id: int, db: Session = Depends(get_db)) -> dict:
+    """List non-primary Muse sessions for a direct-message channel."""
+    _channel, agent, member = _dm_agent_and_member(db, channel_id)
+    sessions = [row for row in muse_direct_client.list_meta_sessions(agent) if not row.get("is_primary")]
+    sessions.sort(key=lambda row: row.get("updated_at_ms", 0), reverse=True)
+    return {"data": {"sessions": sessions, "session_id": member.meta_session_id}}
+
+
+@router.post("/{channel_id}/side-chats", response_model=Data[dict], status_code=201)
+def create_dm_side_chat(channel_id: int, payload: SideChatCreate, db: Session = Depends(get_db)) -> dict:
+    """Create a native Muse side chat and select it for this DM."""
+    _channel, agent, member = _dm_agent_and_member(db, channel_id)
+    session_id = muse_direct_client.create_session(agent, payload.title.strip() or "Muse Hub 旁聊")
+    if not session_id:
+        raise AppError("Muse 旁聊创建失败")
+    member.meta_session_id = session_id
+    db.commit()
+    return {"data": {"session_id": session_id}}
+
+
+@router.put("/{channel_id}/side-chats/current", response_model=Data[dict])
+def select_dm_side_chat(channel_id: int, payload: SideChatSelect, db: Session = Depends(get_db)) -> dict:
+    """Bind one existing non-primary Muse session to this DM."""
+    _channel, agent, member = _dm_agent_and_member(db, channel_id)
+    sessions = muse_direct_client.list_meta_sessions(agent)
+    selected = next((row for row in sessions if row.get("session_id") == payload.session_id and not row.get("is_primary")), None)
+    if selected is None:
+        raise NotFoundError("旁聊不存在或已不可用")
+    member.meta_session_id = payload.session_id
+    db.commit()
+    return {"data": {"session_id": payload.session_id}}
+
+
+@router.get("/{channel_id}/side-chats/{session_id}/messages", response_model=Data[dict])
+def get_dm_side_chat_history(channel_id: int, session_id: str, db: Session = Depends(get_db)) -> dict:
+    """Read and map native Muse events for one side chat without storing transcript rows."""
+    _channel, agent, _member = _dm_agent_and_member(db, channel_id)
+    sessions = muse_direct_client.list_meta_sessions(agent)
+    if not any(row.get("session_id") == session_id and not row.get("is_primary") for row in sessions):
+        raise NotFoundError("旁聊不存在或已不可用")
+    events = sorted(muse_direct_client.list_chat_events(agent, session_id=session_id, limit=200), key=lambda event: int(event.get("seq") or 0))
+    messages = [message for event in events if (message := _side_chat_message(event, agent, channel_id)) is not None]
+    return {"data": {"items": messages, "session_id": session_id}}
 
 
 @router.post("/{channel_id}/messages", response_model=Data[MessageCreated], status_code=201)

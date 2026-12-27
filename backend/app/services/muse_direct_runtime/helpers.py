@@ -121,14 +121,36 @@ def _ensure_channel_session(run_id: int, agent_id: int) -> str | None:
         channel = db.get(Channel, run.channel_id) if run is not None else None
         if agent is None or channel is None:
             return None
+        is_dm = channel.channel_type == "dm"
+        member = db.scalar(select(ChannelMember).where(
+            ChannelMember.channel_id == channel.id, ChannelMember.agent_id == agent.id
+        ))
+        if is_dm:
+            if member is None:
+                member = ChannelMember(channel_id=channel.id, agent_id=agent.id, auto_reply=True)
+                db.add(member)
+                db.flush()
+            snapshot = SimpleNamespace(
+                id=agent.id, handle=agent.handle, muse_cookie_enc=agent.muse_cookie_enc,
+                muse_proxy_url=agent.muse_proxy_url, muse_session_id=agent.muse_session_id,
+            )
+            if member.meta_session_id:
+                sessions = muse_direct_client.list_meta_sessions(snapshot)
+                selected = next((row for row in sessions if row.get("session_id") == member.meta_session_id), None)
+                if selected is not None and not selected.get("is_primary"):
+                    return member.meta_session_id
+                member.meta_session_id = None
+            created = muse_direct_client.create_session(snapshot, "Muse Hub 旁聊")
+            if not created:
+                raise RuntimeError("创建 Muse 旁聊失败，已阻止消息发送到主会话")
+            member.meta_session_id = created
+            db.commit()
+            return created
         mode = getattr(agent, "session_mode", "side_chat") or "side_chat"
         if mode == "main":
             return None
         if mode == "custom":
             return agent.muse_session_id or None
-        member = db.scalar(select(ChannelMember).where(
-            ChannelMember.channel_id == channel.id, ChannelMember.agent_id == agent.id
-        ))
         if member is not None and member.meta_session_id:
             return member.meta_session_id
         snapshot = SimpleNamespace(

@@ -235,11 +235,22 @@ def test_muse_direct_runner_replies_in_group(client, admin_headers, agent_factor
 
 
 def test_muse_direct_runner_replies_in_dm_and_marks_auth_expiry(client, admin_headers, agent_factory, monkeypatch):
+    monkeypatch.setattr(muse_direct_client, "validate_credentials", lambda *_: True)
     agent = agent_factory(transport="muse_direct", muse_cookie="hatch_sess=dm")
     dm = _data(client.post(f"/api/channels/dm/{agent['id']}", headers=admin_headers))
     _post(client, admin_headers, dm["id"], "私聊你好")
-    monkeypatch.setattr(muse_direct_client, "send_message", lambda *_args, **_kwargs: "私聊直连回复")
+    sent = []
+    monkeypatch.setattr(muse_direct_client, "create_session", lambda *_args, **_kwargs: "dm-side-1")
+    monkeypatch.setattr(muse_direct_client, "send_message", lambda *_args, **kwargs: sent.append(kwargs.get("session_id")) or "私聊直连回复")
     assert asyncio.run(muse_direct_runner.run_once()) == 1
+    assert sent == ["dm-side-1"]
+    with SessionLocal() as db:
+        from app.models import ChannelMember
+        member = db.scalar(select(ChannelMember).where(ChannelMember.channel_id == dm["id"]))
+        assert member.meta_session_id == "dm-side-1"
+    monkeypatch.setattr(muse_direct_client, "list_meta_sessions", lambda *_: [
+        {"session_id": "dm-side-1", "title": "DM side chat", "is_primary": False, "updated_at_ms": 1},
+    ])
     messages = _data(client.get(f"/api/channels/{dm['id']}/messages", headers=admin_headers))["items"]
     assert any(item["content"] == "私聊直连回复" for item in messages)
 
@@ -249,6 +260,25 @@ def test_muse_direct_runner_replies_in_dm_and_marks_auth_expiry(client, admin_he
     _post(client, admin_headers, dm["id"], "再试一次")
     assert asyncio.run(muse_direct_runner.run_once()) == 1
     assert _stored_agent(agent["id"]).status == "auth_expired"
+
+
+def test_dm_side_chat_list_filters_primary_and_selection_binds(client, admin_headers, agent_factory, monkeypatch):
+    monkeypatch.setattr(muse_direct_client, "validate_credentials", lambda *_: True)
+    agent = agent_factory(transport="muse_direct", muse_cookie="hatch_sess=side-list")
+    dm = _data(client.post(f"/api/channels/dm/{agent['id']}", headers=admin_headers))
+    monkeypatch.setattr(muse_direct_client, "list_meta_sessions", lambda *_: [
+        {"session_id": "main", "title": "Primary", "snippet": "", "is_primary": True, "updated_at_ms": 100},
+        {"session_id": "side-old", "title": "Old", "snippet": "old", "is_primary": False, "updated_at_ms": 10},
+        {"session_id": "side-new", "title": "New", "snippet": "new", "is_primary": False, "updated_at_ms": 20},
+    ])
+    listed = _data(client.get(f"/api/channels/{dm['id']}/side-chats", headers=admin_headers))
+    assert [row["session_id"] for row in listed["sessions"]] == ["side-new", "side-old"]
+    selected = client.put(f"/api/channels/{dm['id']}/side-chats/current", headers=admin_headers, json={"session_id": "side-old"})
+    assert selected.status_code == 200, selected.text
+    with SessionLocal() as db:
+        from app.models import ChannelMember
+        member = db.scalar(select(ChannelMember).where(ChannelMember.channel_id == dm["id"]))
+        assert member.meta_session_id == "side-old"
 
 
 def test_muse_direct_runner_pool_task_executes_once(client, admin_headers, agent_factory, monkeypatch):

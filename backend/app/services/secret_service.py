@@ -113,7 +113,29 @@ def _delivery_snapshot(agent_id: int, channel_id: int):
         member = db.scalar(select(ChannelMember).where(
             ChannelMember.channel_id == channel_id, ChannelMember.agent_id == agent_id
         ))
-        session_id = (member.meta_session_id if member is not None else None) or agent.muse_session_id
+        channel = db.get(Channel, channel_id)
+        if channel is not None and channel.channel_type == "dm":
+            if member is None:
+                member = ChannelMember(channel_id=channel_id, agent_id=agent_id, auto_reply=True)
+                db.add(member)
+                db.flush()
+            valid_side_chat = False
+            if member.meta_session_id:
+                sessions = muse_direct_client.list_meta_sessions(agent)
+                valid_side_chat = any(
+                    row.get("session_id") == member.meta_session_id and not row.get("is_primary")
+                    for row in sessions
+                )
+            if not valid_side_chat:
+                seed = type("_Snapshot", (), {
+                    "id": agent.id, "handle": agent.handle, "muse_cookie_enc": agent.muse_cookie_enc,
+                    "muse_proxy_url": agent.muse_proxy_url, "muse_session_id": agent.muse_session_id,
+                })()
+                member.meta_session_id = muse_direct_client.create_session(seed, "Muse Hub 旁聊")
+                if not member.meta_session_id:
+                    raise RuntimeError("创建 Muse 旁聊失败，已阻止消息发送到主会话")
+                db.commit()
+        session_id = (member.meta_session_id if member is not None else None) or (agent.muse_session_id if channel is None or channel.channel_type != "dm" else None)
         snapshot = type("_Snapshot", (), {
             "id": agent.id, "handle": agent.handle, "muse_cookie_enc": agent.muse_cookie_enc,
             "muse_proxy_url": agent.muse_proxy_url, "muse_session_id": agent.muse_session_id,

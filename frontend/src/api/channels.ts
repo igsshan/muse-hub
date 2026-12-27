@@ -6,10 +6,19 @@ import type {
   ContextItemOut,
   LiveRunItemOut,
   MessageOut,
+  MetaSessionItem,
   PageData,
 } from '@/types/muse'
 
 export const channelApi = {
+  listSideChats: (channelId: number) =>
+    apiRequest<{ sessions: MetaSessionItem[]; session_id: string | null }>(`/api/channels/${channelId}/side-chats`),
+  createSideChat: (channelId: number, title = 'Muse Hub 旁聊') =>
+    apiRequest<{ session_id: string }>(`/api/channels/${channelId}/side-chats`, { method: 'POST', body: JSON.stringify({ title }) }),
+  selectSideChat: (channelId: number, sessionId: string) =>
+    apiRequest<{ session_id: string }>(`/api/channels/${channelId}/side-chats/current`, { method: 'PUT', body: JSON.stringify({ session_id: sessionId }) }),
+  sideChatMessages: (channelId: number, sessionId: string) =>
+    apiRequest<{ items: MessageOut[]; session_id: string }>(`/api/channels/${channelId}/side-chats/${encodeURIComponent(sessionId)}/messages`),
   list: (page = 1, pageSize = 100) =>
     apiRequest<PageData<ChannelOut>>(`/api/channels?page=${page}&page_size=${pageSize}`),
   create: (body: { slug: string; name: string; topic?: string; max_hops?: number }) =>
