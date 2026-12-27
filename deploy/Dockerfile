@@ -19,7 +19,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-venv python3-pip ca-certificates \
-      chromium xvfb openbox xdotool x11vnc novnc fonts-wqy-microhei \
+      chromium xvfb openbox xdotool x11vnc tigervnc-standalone-server novnc fonts-wqy-microhei \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 

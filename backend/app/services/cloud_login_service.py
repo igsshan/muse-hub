@@ -260,7 +260,8 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
     chromium = find_chromium_binary()
     xvfb = shutil.which("Xvfb")
     x11vnc = shutil.which("x11vnc")
-    if not (chromium and xvfb and x11vnc):
+    xvnc = shutil.which("Xvnc")
+    if not (chromium and ((xvnc) or (xvfb and x11vnc))):
         raise ConflictError("当前运行环境未启用云端浏览器（需在 Docker 容器内使用）")
     pdir = profile_dir(agent_id)
     pdir.mkdir(parents=True, exist_ok=True)
@@ -290,21 +291,30 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
         return proc
 
     try:
-        p_xvfb = spawn("Xvfb", [xvfb, f":{display_num}", "-screen", "0", "1280x820x24", "-ac"], env)
-        _wait_ready(p_xvfb, "Xvfb", lambda: _x_ready(x_socket_dir / f"X{display_num}"), log_path)
+        if xvnc:
+            # TigerVNC Xvnc: virtual display + RFB server in one process.
+            # x11vnc on Altare accepted TCP but never sent the RFB banner.
+            p_vnc = spawn("Xvnc", [xvnc, f":{display_num}", "-geometry", "1280x820",
+                 "-depth", "24", "-rfbport", str(vnc_port), "-localhost",
+                 "-SecurityTypes", "None", "-AlwaysShared", "-ac",
+                 "-nolisten", "tcp"], env)
+            _wait_ready(p_vnc, "Xvnc", lambda: _x_ready(x_socket_dir / f"X{display_num}"), log_path)
+            logger.info('Xvnc agent=%d pid=%d display=:%d rfbport=%d',
+                        agent_id, p_vnc.pid, display_num, vnc_port)
+        else:
+            p_xvfb = spawn("Xvfb", [xvfb, f":{display_num}", "-screen", "0", "1280x820x24", "-ac"], env)
+            _wait_ready(p_xvfb, "Xvfb", lambda: _x_ready(x_socket_dir / f"X{display_num}"), log_path)
+            p_vnc = spawn("x11vnc", [x11vnc, "-display", f":{display_num}", "-rfbport", str(vnc_port),
+                 "-nopw", "-listen", "127.0.0.1", "-allow", "127.0.0.1", "-no6", "-nolookup",
+                 "-forever", "-shared", "-xkb", "-repeat",
+                 "-noxdamage", "-wait", "10", "-defer", "10"], env)
+            logger.info('x11vnc agent=%d pid=%d display=:%d requested listen=127.0.0.1:%d',
+                        agent_id, p_vnc.pid, display_num, vnc_port)
+            _check_running(p_vnc, "x11vnc", log_path)
         openbox = shutil.which("openbox")
         if openbox:
             spawn("openbox", [openbox], env)
             time.sleep(0.2)
-        p_vnc = spawn("x11vnc", [x11vnc, "-display", f":{display_num}", "-rfbport", str(vnc_port),
-             "-nopw", "-listen", "127.0.0.1", "-allow", "127.0.0.1", "-no6", "-nolookup",
-             "-forever", "-shared", "-xkb", "-repeat",
-             "-noxdamage", "-wait", "10", "-defer", "10"], env)
-        logger.info('x11vnc agent=%d pid=%d display=:%d requested listen=127.0.0.1:%d',
-                    agent_id, p_vnc.pid, display_num, vnc_port)
-        # Leave the first RFB handshake to the bridge; short-lived probes can
-        # queue incomplete clients while x11vnc is still initializing.
-        _check_running(p_vnc, "x11vnc", log_path)
         chrome_args = [
             chromium, f"--user-data-dir={pdir}", f"--remote-debugging-port={cdp_port}",
             "--remote-debugging-address=127.0.0.1", "--no-sandbox", "--disable-dev-shm-usage",
@@ -316,7 +326,7 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
         chrome_args.append(start_url)
         p_chrome = spawn("Chromium", chrome_args, env)
         _wait_ready(p_chrome, "Chromium CDP", lambda: _cdp_ready(cdp_port), log_path, timeout=12)
-        _check_running(p_vnc, "x11vnc", log_path)
+        _check_running(p_vnc, "Xvnc" if xvnc else "x11vnc", log_path)
         return procs
     except Exception:
         for proc in reversed(procs):

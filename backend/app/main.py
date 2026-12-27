@@ -146,6 +146,13 @@ def _register_routers(application: FastAPI) -> None:
 def create_app() -> FastAPI:
     """Build the application with middleware, handlers and routers."""
     logging.basicConfig(level=settings.log_level.upper())
+    # Polling endpoints flood the log and bury cloud-login diagnostics.
+    class _PollFilter(logging.Filter):
+        def filter(self, record):
+            msg = record.getMessage()
+            return not ("cloud-login/status" in msg or "127.0.0.1:9222/json" in msg)
+    for _name in ("uvicorn.access", "httpx"):
+        logging.getLogger(_name).addFilter(_PollFilter())
     docs_enabled = settings.environment.lower() != "production"
     application = FastAPI(
         title=settings.app_name,
