@@ -43,21 +43,21 @@ def test_spawn_leaves_first_vnc_connection_to_bridge(monkeypatch, tmp_path, capl
     spawn = Mock(side_effect=lambda args, **kw: Mock(args=args, pid=17, poll=Mock(return_value=None)))
     monkeypatch.setattr(service.subprocess, 'Popen', spawn)
     caplog.set_level(logging.INFO)
-    _, vnc, chrome = service._spawn_browser_stack(90, 5927, 9222, 2, '')
+    vnc, chrome = service._spawn_browser_stack(90, 5927, 9222, 2, '')
+    assert vnc.args[0] == 'Xvnc' and vnc.args[1] == ':90'
     assert vnc.args[vnc.args.index('-rfbport') + 1] == '5927'
-    assert vnc.args[vnc.args.index('-listen') + 1] == '127.0.0.1'
-    assert '-no6' in vnc.args and '-nolookup' in vnc.args
-    assert vnc.args[vnc.args.index('-allow') + 1] == '127.0.0.1'
-    assert vnc.args[vnc.args.index('-display') + 1] == spawn.call_args_list[1].kwargs['env']['DISPLAY'] == ':90'
+    assert '-localhost' in vnc.args
+    assert vnc.args[vnc.args.index('-SecurityTypes') + 1] == 'None'
+    assert spawn.call_args_list[0].kwargs['env']['DISPLAY'] == ':90'
     probe.assert_not_called()
-    assert 'requested listen=127.0.0.1:5927' in caplog.text
+    assert 'Xvnc agent=2' in caplog.text and 'rfbport=5927' in caplog.text
     assert chrome.args[0] == 'chrome' and not vnc.terminate.called
 
     # x11vnc may exit while Chromium is starting, after the initial poll.
-    vnc.poll.side_effect = [None, 7, 7]
-    spawn.side_effect = [Mock(poll=Mock(return_value=None)), vnc, chrome]
+    vnc.poll.side_effect = [None, None, 7, 7, 7]
+    spawn.side_effect = [vnc, chrome]
     monkeypatch.setattr(service, '_stderr_tail', lambda *_: 'display unavailable')
-    with pytest.raises(RuntimeError, match='x11vnc.*退出码 7.*display unavailable'):
+    with pytest.raises(RuntimeError, match='Xvnc.*退出码 7.*display unavailable'):
         service._spawn_browser_stack(90, 5927, 9222, 2, '')
     chrome.terminate.assert_called_once()
 
