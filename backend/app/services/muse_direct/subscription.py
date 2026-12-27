@@ -63,18 +63,23 @@ def _subscription_references(js: str) -> dict[str, int]:
     return scores
 
 
-def _discover_action() -> str | None:
+def _discover_candidates(cookies: dict | None = None) -> list[str]:
     headers = {k: v for k, v in _subscription_headers().items() if k.startswith(('sec-ch-', 'Accept-Language', 'Referer', 'User-Agent'))}
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 25
     scores = {}
     try:
-        with httpx.Client(headers=headers, timeout=3) as client:
+        # Authenticated shell: the subscription chunk is usually lazy-loaded
+        # after login and absent from the anonymous landing page.
+        with httpx.Client(headers=headers, cookies=cookies or {}, timeout=5) as client:
             page = client.get(MUSE_WEB_ORIGIN + '/')
             if page.status_code != 200:
-                return None
-            for url in _chunk_urls(page.text)[:16]:
-                if time.monotonic() >= deadline:
-                    break
+                return []
+            queue = _chunk_urls(page.text)
+            seen = set(queue)
+            fetched = 0
+            while queue and fetched < 64 and time.monotonic() < deadline:
+                url = queue.pop(0)
+                fetched += 1
                 try:
                     chunk = client.get(url)
                 except httpx.HTTPError:
@@ -83,13 +88,23 @@ def _discover_action() -> str | None:
                     continue
                 for key, score in _subscription_references(chunk.text).items():
                     scores[key] = max(score, scores.get(key, 0))
-                if 4 in scores.values():
-                    break
+                # Follow webpack chunk references to lazy chunks.
+                for rel in re.findall(r'_next/static/[A-Za-z0-9_./-]+\.js', chunk.text):
+                    nxt = MUSE_WEB_ORIGIN + '/' + rel
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        queue.append(nxt)
     except (httpx.HTTPError, ValueError):
-        return None
-    highest = max(scores.values(), default=0)
-    best = [key for key, score in scores.items() if score == highest]
-    return best[0] if len(best) == 1 else None
+        return []
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+    logger.warning('Muse quota action discovery: %d candidate(s), top scores %s',
+                   len(ranked), [score for _, score in ranked[:8]])
+    return [key for key, _ in ranked]
+
+
+def _discover_action(cookies: dict | None = None) -> str | None:
+    candidates = _discover_candidates(cookies)
+    return candidates[0] if candidates else None
 
 
 def _safe_upstream_detail(text: str, secrets: dict[str, str] | None = None) -> str:
@@ -174,21 +189,23 @@ def fetch_subscription(agent) -> dict:
             if response.status_code == 409:
                 previous = _action_id
                 _action_id = MUSE_SUBSCRIPTION_ACTION_ID
-                candidate = None
+                candidates = []
                 if time.monotonic() >= _discover_after:
                     _discover_after = time.monotonic() + 300
-                    candidate = _discover_action()
-                if candidate and candidate != previous:
+                    candidates = _discover_candidates(pairs)
+                for candidate in candidates[:8]:
+                    if candidate == previous:
+                        continue
                     response = post(candidate)
                     if response.status_code == 200:
                         try:
                             result = _parse_subscription_action(response.text)
-                        except MuseDirectError as error:
-                            raise MuseDirectError('订阅 Action 验证失败，已回退内置 ID') from error
+                        except MuseDirectError:
+                            continue
                         _action_id = candidate
                         _discover_after = 0.0
                         return result
-                elif previous != _action_id:
+                if previous != _action_id and response.status_code == 409:
                     response = post(_action_id)
                 hint = '；订阅 Action 自动发现失败或冷却中，已回退内置 ID'
     except MuseDirectError:

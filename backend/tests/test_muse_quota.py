@@ -102,7 +102,7 @@ def test_muse_quota_bulk_keeps_cookie_failure_per_account(client, admin_headers,
 
 
 def test_quota_http_error_includes_redacted_upstream_body(monkeypatch):
-    monkeypatch.setattr(subscription, '_discover_action', lambda: None)
+    monkeypatch.setattr(subscription, '_discover_candidates', lambda cookies=None: [])
     monkeypatch.setattr(subscription, '_discover_after', 0)
 
     agent = SimpleNamespace(muse_cookie_enc="enc", muse_proxy_url=None)
@@ -157,7 +157,7 @@ def test_discovery_only_after_conflict_and_cached(monkeypatch, found):
         return httpx.Response(409, text='Server Action unavailable.')
 
     def get(request):
-        assert 'cookie' not in request.headers and 'next-action' not in request.headers
+        assert 'next-action' not in request.headers  # authenticated shell fetch carries the agent cookie
         calls.append(request.url.path)
         if request.url.path == '/':
             return httpx.Response(200, text='''<script src="/_next/static/chunks/a.js"></script>
@@ -182,9 +182,9 @@ def test_discovery_does_not_cache_unparseable_200(monkeypatch):
     monkeypatch.setattr(subscription, 'decrypt_secret', lambda _: 'hatch_sess=mock')
     monkeypatch.setattr(subscription, '_action_id', subscription.MUSE_SUBSCRIPTION_ACTION_ID)
     monkeypatch.setattr(subscription, '_discover_after', 0)
-    monkeypatch.setattr(subscription, '_discover_action', lambda: 'a' * 40)
+    monkeypatch.setattr(subscription, '_discover_candidates', lambda cookies=None: ['a' * 40])
     replies = iter([httpx.Response(409), httpx.Response(200, text='1:{"success":true}')])
     monkeypatch.setattr(httpx, 'post', lambda *args, **kwargs: next(replies))
-    with pytest.raises(subscription.MuseDirectError, match='验证失败'):
+    with pytest.raises(subscription.MuseDirectError, match='格式异常|409'):
         subscription.fetch_subscription(agent)
     assert subscription._action_id == subscription.MUSE_SUBSCRIPTION_ACTION_ID

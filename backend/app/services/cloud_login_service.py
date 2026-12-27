@@ -235,8 +235,8 @@ RFB_VERSION = re.compile(rb'RFB [0-9]{3}\.[0-9]{3}\n')
 def _vnc_ready(port: int) -> bool:
     try:
         with socket.create_connection(('127.0.0.1', port), timeout=1) as sock:
-            with sock.makefile('rb') as stream:
-                return bool(RFB_VERSION.fullmatch(stream.read(12)))
+            sock.settimeout(1)
+            return bool(RFB_VERSION.fullmatch(sock.recv(12)))
     except OSError:
         return False
 
@@ -285,7 +285,7 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
         p_vnc = spawn("x11vnc", [x11vnc, "-display", f":{display_num}", "-rfbport", str(vnc_port),
              "-nopw", "-localhost", "-forever", "-shared", "-xkb", "-repeat",
              "-noxdamage", "-wait", "10", "-defer", "10"], env)
-        _wait_ready(p_vnc, "x11vnc", lambda: _vnc_ready(vnc_port), log_path)
+        _wait_ready(p_vnc, "x11vnc", lambda: _vnc_ready(vnc_port), log_path, timeout=15)
         chrome_args = [
             chromium, f"--user-data-dir={pdir}", f"--remote-debugging-port={cdp_port}",
             "--remote-debugging-address=127.0.0.1", "--no-sandbox", "--disable-dev-shm-usage",
