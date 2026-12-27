@@ -1,6 +1,10 @@
 """Tests for Reading a direct Muse account's remaining allowance."""
 
 import contextlib
+from types import SimpleNamespace
+
+import httpx
+import pytest
 
 from app.services import muse_direct_client
 from app.services.muse_direct import subscription
@@ -98,7 +102,8 @@ def test_muse_quota_bulk_keeps_cookie_failure_per_account(client, admin_headers,
 
 
 def test_quota_http_error_includes_redacted_upstream_body(monkeypatch):
-    from types import SimpleNamespace
+    monkeypatch.setattr(subscription, '_discover_action', lambda: None)
+    monkeypatch.setattr(subscription, '_discover_after', 0)
 
     agent = SimpleNamespace(muse_cookie_enc="enc", muse_proxy_url=None)
 
@@ -117,3 +122,69 @@ def test_quota_http_error_includes_redacted_upstream_body(monkeypatch):
         assert "secret-value" not in str(error)
     else:
         raise AssertionError("expected upstream error")
+
+
+@pytest.mark.parametrize('length', [40, 42])
+def test_subscription_reference_ranking(length):
+    correct = 'c' * length
+    js = f'''createServerReference("{'a'*40}",x,"getUsage");
+             (0,n.createServerReference)('{correct}',x,"getSubscription");f({{includeAgreement:true}});
+             createServerReference("{'d'*42}",x,"cancelSubscription");
+             createServerReference("{'e'*40}",x,"getProfile");'''
+    scores = subscription._subscription_references(js)
+    assert max(scores, key=scores.get) == correct
+    assert 'd'*42 not in scores and 'e'*40 not in scores
+    assert subscription._subscription_references(
+        f'createServerReference("{"a"*40}");const getSubscription=createServerReference("{correct}")'
+    ) == {correct: 3}
+
+
+@pytest.mark.parametrize('found', [True, False])
+def test_discovery_only_after_conflict_and_cached(monkeypatch, found):
+    correct = 'b' * 42
+    original = subscription.MUSE_SUBSCRIPTION_ACTION_ID
+    agent = SimpleNamespace(muse_cookie_enc='enc', muse_proxy_url='http://proxy.invalid')
+    monkeypatch.setattr(subscription, 'decrypt_secret', lambda _: 'hatch_sess=private-cookie')
+    monkeypatch.setattr(subscription, '_action_id', original)
+    monkeypatch.setattr(subscription, '_discover_after', 0)
+    calls = []
+
+    def post(url, **kwargs):
+        action = kwargs['headers']['Next-Action']
+        calls.append(action)
+        if action == correct:
+            return httpx.Response(200, text='1:{"success":true,"subscription":{"quota":42}}')
+        return httpx.Response(409, text='Server Action unavailable.')
+
+    def get(request):
+        assert 'cookie' not in request.headers and 'next-action' not in request.headers
+        calls.append(request.url.path)
+        if request.url.path == '/':
+            return httpx.Response(200, text='''<script src="/_next/static/chunks/a.js"></script>
+                <script src="https://other.invalid/_next/static/x.js"></script>
+                <link href="/_next/static/chunks/a.js"><script src="/not-next.js"></script>''')
+        return httpx.Response(200, text=f'createServerReference("{correct}",x,"getSubscription")' if found else '')
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: client(transport=httpx.MockTransport(get), **kw))
+    monkeypatch.setattr(httpx, 'post', post)
+    for _ in range(2):
+        if found:
+            assert subscription.fetch_subscription(agent) == {'quota': 42}
+        else:
+            with pytest.raises(subscription.MuseDirectError, match='409.*回退'):
+                subscription.fetch_subscription(agent)
+    assert calls == [original, '/', '/_next/static/chunks/a.js'] + ([correct, correct] if found else [original])
+
+
+def test_discovery_does_not_cache_unparseable_200(monkeypatch):
+    agent = SimpleNamespace(muse_cookie_enc='enc', muse_proxy_url='http://proxy.invalid')
+    monkeypatch.setattr(subscription, 'decrypt_secret', lambda _: 'hatch_sess=mock')
+    monkeypatch.setattr(subscription, '_action_id', subscription.MUSE_SUBSCRIPTION_ACTION_ID)
+    monkeypatch.setattr(subscription, '_discover_after', 0)
+    monkeypatch.setattr(subscription, '_discover_action', lambda: 'a' * 40)
+    replies = iter([httpx.Response(409), httpx.Response(200, text='1:{"success":true}')])
+    monkeypatch.setattr(httpx, 'post', lambda *args, **kwargs: next(replies))
+    with pytest.raises(subscription.MuseDirectError, match='验证失败'):
+        subscription.fetch_subscription(agent)
+    assert subscription._action_id == subscription.MUSE_SUBSCRIPTION_ACTION_ID

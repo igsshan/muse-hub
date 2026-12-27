@@ -23,8 +23,23 @@ function mountCredentialModal() {
 
 describe('CloudLoginModal startUrl', () => {
   afterEach(() => {
+    vi.useRealTimers()
     setLocale('zh-CN')
     vi.restoreAllMocks()
+  })
+
+  it('renders bridge errors from status without removing the noVNC frame', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const wrapper = mountCredentialModal()
+    await flushPromises()
+    vi.mocked(cloudLoginApi.status).mockResolvedValue({
+      active: true, status: 'waiting_login', bridge_stage: 'error', error: 'RFB timeout', vnc_url: 'https://vnc.example/live',
+    } as never)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(wrapper.get('[role="status"]').text()).toContain(t('vm.0245'))
+    expect(wrapper.text()).toContain('RFB timeout')
+    expect(wrapper.find('iframe').exists()).toBe(true)
+    wrapper.unmount()
   })
 
   it('passes startUrl to cloudLoginApi.start', async () => {

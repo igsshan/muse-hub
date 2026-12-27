@@ -239,5 +239,9 @@ export default {
   "vm.0238": "Close VM files",
   "vm.0239": "Secure Login · {host}",
   "vm.0240": "Mask input (hide password)",
-  "vm.0241": "Show input"
+  "vm.0241": "Show input",
+  "vm.0242": "Waiting for VNC",
+  "vm.0243": "VNC connected, waiting for first frame",
+  "vm.0244": "First frame forwarded",
+  "vm.0245": "Display connection failed"
 } as const

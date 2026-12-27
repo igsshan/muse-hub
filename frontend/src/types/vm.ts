@@ -2,6 +2,8 @@ export interface CloudLoginStatusOut {
   active: boolean
   agent_id: number
   status: 'idle' | 'starting' | 'waiting_login' | 'captured' | 'failed' | 'closed'
+  bridge_stage?: 'waiting_vnc' | 'connected' | 'first_frame' | 'error' | null
+  error?: string | null
   message: string
   session_token: string | null
   vnc_url: string | null

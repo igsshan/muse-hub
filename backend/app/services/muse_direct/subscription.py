@@ -3,6 +3,9 @@
 import json
 import logging
 import re
+import time
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -14,11 +17,84 @@ from app.services.muse_direct.errors import MuseAuthError, MuseDirectError
 from app.services.muse_direct.transport import _default_proxy, _proxy_environment, _translate
 
 logger = logging.getLogger("muse.quota")
+_action_id = MUSE_SUBSCRIPTION_ACTION_ID
+_discover_after = 0.0
+_REFERENCE = re.compile(r'''createServerReference\s*\)?\s*\(\s*["']([a-fA-F0-9]{40}(?:[a-fA-F0-9]{2})?)["']''')
+
+
+def _chunk_urls(html: str) -> list[str]:
+    urls = []
+
+    class Scripts(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag not in ('script', 'link'):
+                return
+            src = dict(attrs).get('src' if tag == 'script' else 'href')
+            if not src:
+                return
+            url = urljoin(MUSE_WEB_ORIGIN, src)
+            path = urlsplit(url).path
+            if (url.startswith(MUSE_WEB_ORIGIN + '/_next/static/') and path.endswith('.js')
+                    and url not in urls):
+                urls.append(url)
+
+    Scripts().feed(html)
+    return urls
+
+
+def _subscription_references(js: str) -> dict[str, int]:
+    """Rank only relevant references; never try arbitrary authenticated actions."""
+    matches = list(_REFERENCE.finditer(js))
+    scores = {}
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(js)
+        # A development build can name the variable before the reference;
+        # minified builds usually keep the action name in the argument list.
+        assignment = re.search(r'(\w+)\s*=\s*(?:\(0,\s*)?(?:\w+\.)?$', js[max(0, match.start() - 90):match.start()])
+        context = js[match.end():min(end, match.end() + 320)]
+        context = re.sub(r'\w+\s*=\s*(?:\(0,\s*)?(?:\w+\.)?$', '', context)
+        if assignment:
+            context = assignment[1] + ' ' + context
+        if re.search(r'(cancel|delete|update|change|create|set|buy|reset)\w*(subscription|usage|quota)', context, re.I):
+            continue
+        for score, pattern in enumerate((r'usage|quota', r'subscription', r'(get|fetch)\w*subscription', r'includeAgreement'), 1):
+            if re.search(pattern, context, re.I):
+                scores[match[1]] = max(scores.get(match[1], 0), score)
+    return scores
+
+
+def _discover_action() -> str | None:
+    headers = {k: v for k, v in _subscription_headers().items() if k.startswith(('sec-ch-', 'Accept-Language', 'Referer', 'User-Agent'))}
+    deadline = time.monotonic() + 8
+    scores = {}
+    try:
+        with httpx.Client(headers=headers, timeout=3) as client:
+            page = client.get(MUSE_WEB_ORIGIN + '/')
+            if page.status_code != 200:
+                return None
+            for url in _chunk_urls(page.text)[:16]:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    chunk = client.get(url)
+                except httpx.HTTPError:
+                    continue
+                if chunk.status_code != 200:
+                    continue
+                for key, score in _subscription_references(chunk.text).items():
+                    scores[key] = max(score, scores.get(key, 0))
+                if 4 in scores.values():
+                    break
+    except (httpx.HTTPError, ValueError):
+        return None
+    highest = max(scores.values(), default=0)
+    best = [key for key, score in scores.items() if score == highest]
+    return best[0] if len(best) == 1 else None
 
 
 def _safe_upstream_detail(text: str, secrets: dict[str, str] | None = None) -> str:
     """Keep upstream diagnostics useful without retaining credential-shaped values."""
-    detail = re.sub(r"(?i)(cookie|set-cookie|authorization|token|secret)([\"']?\s*[=:]\s*[\"']?)[^,;\s\"']+", r"\1\2[redacted]", text)
+    detail = re.sub(r"(?i)(cookie|authorization|token|secret|password)([\"']?\s*[=:]\s*[\"']?).*", r"\1\2[redacted]", text)
     for value in (secrets or {}).values():
         if value:
             detail = detail.replace(value, "[redacted]")
@@ -81,13 +157,40 @@ def fetch_subscription(agent) -> dict:
     if not pairs:
         raise MuseAuthError("Muse Cookie 为空")
     proxy = getattr(agent, "muse_proxy_url", None) or _default_proxy() or settings.muse_default_proxy
+    global _action_id, _discover_after
+
+    def post(action_id):
+        return httpx.post(
+            f"{MUSE_WEB_ORIGIN}{MUSE_SUBSCRIPTION_PATH}",
+            headers={**_subscription_headers(), 'Next-Action': action_id}, cookies=pairs,
+            content=MUSE_SUBSCRIPTION_BODY, timeout=20.0, follow_redirects=True,
+        )
+
+    hint = ''
     try:
+        # The proxy context already serializes requests across refresh workers.
         with _proxy_environment(proxy):
-            response = httpx.post(
-                f"{MUSE_WEB_ORIGIN}{MUSE_SUBSCRIPTION_PATH}",
-                headers=_subscription_headers(), cookies=pairs,
-                content=MUSE_SUBSCRIPTION_BODY, timeout=20.0, follow_redirects=True,
-            )
+            response = post(_action_id)
+            if response.status_code == 409:
+                previous = _action_id
+                _action_id = MUSE_SUBSCRIPTION_ACTION_ID
+                candidate = None
+                if time.monotonic() >= _discover_after:
+                    _discover_after = time.monotonic() + 300
+                    candidate = _discover_action()
+                if candidate and candidate != previous:
+                    response = post(candidate)
+                    if response.status_code == 200:
+                        try:
+                            result = _parse_subscription_action(response.text)
+                        except MuseDirectError as error:
+                            raise MuseDirectError('订阅 Action 验证失败，已回退内置 ID') from error
+                        _action_id = candidate
+                        _discover_after = 0.0
+                        return result
+                elif previous != _action_id:
+                    response = post(_action_id)
+                hint = '；订阅 Action 自动发现失败或冷却中，已回退内置 ID'
     except MuseDirectError:
         raise
     except Exception as error:  # noqa: BLE001
@@ -96,8 +199,8 @@ def fetch_subscription(agent) -> dict:
         raise MuseDirectError("Muse 额度接口拒绝访问，可能 Muse 页面版本已更新")
     if response.status_code >= 400:
         detail = _safe_upstream_detail(response.text, pairs)
-        logger.warning("Muse quota upstream HTTP %s: %s", response.status_code, detail)
-        raise MuseDirectError(f"Muse 额度接口返回 HTTP {response.status_code}：{detail}")
+        logger.warning("Muse quota upstream HTTP %s%s", response.status_code, hint)
+        raise MuseDirectError(f"Muse 额度接口返回 HTTP {response.status_code}：{detail}{hint}")
     return _parse_subscription_action(response.text)
 
 

@@ -65,6 +65,9 @@ class CloudLoginSession:
     procs: list[subprocess.Popen] = field(default_factory=list)
     watcher_task: asyncio.Task | None = None
     proxy_auth_task: asyncio.Task | None = None
+    bridge_stage: str = 'waiting_vnc'
+    bridge_error: str | None = None
+    ws_deadline: float | None = None
 
 
 _by_token: dict[str, CloudLoginSession] = {}
@@ -80,13 +83,20 @@ def _session_dict(session: CloudLoginSession | None, agent_id: int) -> dict:
     if session is None:
         return {
             "active": False, "agent_id": agent_id, "status": "idle",
-            "message": "", "session_token": None, "vnc_url": None,
+            "message": "", "session_token": None, "vnc_url": None, "bridge_stage": None, "error": None,
             "has_profile": has_profile(agent_id),
         }
     active = session.status in ("starting", "waiting_login")
+    stage = session.bridge_stage if active else None
+    error = session.bridge_error if active else None
+    if session.status == 'failed':
+        stage, error = 'error', session.message
+    elif active and session.ws_deadline and time.monotonic() >= session.ws_deadline:
+        stage, error = 'error', '未收到 noVNC WebSocket 连接，请检查页面加载和反向代理'
     return {
         "active": active, "agent_id": session.agent_id, "mode": session.mode, "status": session.status,
         "message": session.message, "session_token": session.token if active else None,
+        "bridge_stage": stage, "error": error,
         "vnc_url": _vnc_url(session.token) if active else None,
         "has_profile": has_profile(agent_id),
     }
@@ -162,13 +172,19 @@ def _cloud_log_path(agent_id: int) -> str:
 
 
 def _capture_stderr(proc: subprocess.Popen, name: str, path: str) -> None:
+    # Fail startup synchronously if the log cannot be opened.
+    log = open(path, "a", encoding="utf-8", buffering=1)
+    log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{name}] --- starting ---\n")
+
     def drain() -> None:
-        if proc.stderr is None:
-            return
-        with open(path, "a", encoding="utf-8") as log:
+        with log:
+            if proc.stderr is None:
+                return
             for raw in iter(proc.stderr.readline, b""):
-                line = raw.decode("utf-8", errors="replace").rstrip()
-                line = re.sub(r"(?i)(cookie|authorization|token|access_token|refresh_token)([=: ]+)[^&\s,;]+", r"\1\2[redacted]", line)
+                line = raw.decode("utf-8", errors="replace").rstrip()[:2000]
+                if re.search(r'cookie|authorization|token|password|passwd|secret|bearer', line, re.I):
+                    line = '[redacted]'
+                line = re.sub(r'(?i)\b(?:https?|wss?|socks5)://\S+', '[url]', line)
                 log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{name}] {line}\n")
                 log.flush()
     threading.Thread(target=drain, daemon=True).start()
@@ -193,18 +209,36 @@ def _wait_ready(proc: subprocess.Popen, name: str, ready, log_path: str, timeout
 
 
 def _stderr_tail(name: str, log_path: str) -> str:
+    name = name.removesuffix(' CDP')
     try:
-        lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
-        selected = [line for line in lines if f"[{name}]" in line][-8:]
+        with open(log_path, 'rb') as log:
+            log.seek(max(0, log.seek(0, os.SEEK_END) - 65536))
+            lines = log.read().decode('utf-8', errors='replace').splitlines()
+        selected = []
+        for line in reversed(lines):
+            if f'[{name}]' not in line:
+                continue
+            if line.endswith('--- starting ---'):
+                break
+            selected.append(line)
+            if len(selected) == 8:
+                break
+        selected.reverse()
         return " | ".join(line.split("] ", 1)[-1] for line in selected) or "暂无输出"
     except OSError:
         return "日志文件不可读"
 
 
-def _tcp_ready(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.2)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+RFB_VERSION = re.compile(rb'RFB [0-9]{3}\.[0-9]{3}\n')
+
+
+def _vnc_ready(port: int) -> bool:
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=1) as sock:
+            with sock.makefile('rb') as stream:
+                return bool(RFB_VERSION.fullmatch(stream.read(12)))
+    except OSError:
+        return False
 
 
 def _cdp_ready(port: int) -> bool:
@@ -233,25 +267,25 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
     env = {**os.environ, "DISPLAY": f":{display_num}", "HOME": str(home)}
     log_path = _cloud_log_path(agent_id)
 
+    procs: list[subprocess.Popen] = []
+
     def spawn(name: str, args: list[str], child_env: dict | None = None) -> subprocess.Popen:
         proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=child_env)
+        procs.append(proc)
         _capture_stderr(proc, name, log_path)
         return proc
 
-    procs: list[subprocess.Popen] = []
     try:
         p_xvfb = spawn("Xvfb", [xvfb, f":{display_num}", "-screen", "0", "1280x820x24", "-ac"], env)
-        procs.append(p_xvfb)
         _wait_ready(p_xvfb, "Xvfb", lambda: (x_socket_dir / f"X{display_num}").exists(), log_path)
         openbox = shutil.which("openbox")
         if openbox:
-            procs.append(spawn("openbox", [openbox], env))
+            spawn("openbox", [openbox], env)
             time.sleep(0.2)
         p_vnc = spawn("x11vnc", [x11vnc, "-display", f":{display_num}", "-rfbport", str(vnc_port),
              "-nopw", "-localhost", "-forever", "-shared", "-xkb", "-repeat",
-             "-noxdamage", "-wait", "10", "-defer", "10", "-quiet"], env)
-        procs.append(p_vnc)
-        _wait_ready(p_vnc, "x11vnc", lambda: _tcp_ready(vnc_port), log_path)
+             "-noxdamage", "-wait", "10", "-defer", "10"], env)
+        _wait_ready(p_vnc, "x11vnc", lambda: _vnc_ready(vnc_port), log_path)
         chrome_args = [
             chromium, f"--user-data-dir={pdir}", f"--remote-debugging-port={cdp_port}",
             "--remote-debugging-address=127.0.0.1", "--no-sandbox", "--disable-dev-shm-usage",
@@ -262,8 +296,7 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
             chrome_args.append(f"--proxy-server={proxy}")
         chrome_args.append(start_url)
         p_chrome = spawn("Chromium", chrome_args, env)
-        procs.append(p_chrome)
-        _wait_ready(p_chrome, "Chromium CDP", lambda: _cdp_ready(cdp_port), log_path)
+        _wait_ready(p_chrome, "Chromium CDP", lambda: _cdp_ready(cdp_port), log_path, timeout=12)
         return procs
     except Exception:
         for proc in reversed(procs):
@@ -368,9 +401,10 @@ async def start_session(agent_id: int, mode: str = "login", reset_profile: bool 
     except Exception as error:
         _used_displays.discard(display_num)
         session.status = "failed"
-        session.message = f"云端浏览器启动失败：{error}"
+        detail = str(error) if isinstance(error, (RuntimeError, ConflictError)) else type(error).__name__
+        session.message = f"云端浏览器启动失败：{detail}"
         _by_agent[agent_id] = session
-        logger.exception("cloud login startup failed for agent %s", agent_id)
+        logger.error("cloud login startup failed for agent %s: %s", agent_id, detail)
         return _session_dict(session, agent_id)
     try:
         proxy_auth_task = await start_cdp_proxy_auth(cdp_port, *proxy_auth) if proxy_auth else None
@@ -387,6 +421,7 @@ async def start_session(agent_id: int, mode: str = "login", reset_profile: bool 
         return _session_dict(session, agent_id)
     session.proxy_auth_task = proxy_auth_task
     _by_token[token] = session
+    session.ws_deadline = time.monotonic() + 15
     _by_agent[agent_id] = session
     session.watcher_task = asyncio.create_task(_watch_session(session))
     await asyncio.sleep(0.8)

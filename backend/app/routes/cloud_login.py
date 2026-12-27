@@ -1,8 +1,10 @@
 """Admin routes and noVNC WebSocket bridge for cloud isolated Muse login."""
 
 import asyncio
+import base64
 import contextlib
 import logging
+import re
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -15,6 +17,20 @@ from app.services import cloud_login_cdp, cloud_login_service
 
 router = APIRouter(tags=["cloud-login"])
 logger = logging.getLogger("muse.cloud_login.ws")
+
+
+def _redact_cloud_path(record: logging.LogRecord) -> bool:
+    # Uvicorn includes the WS path and start URL query in its access logs.
+    if isinstance(record.args, tuple):
+        record.args = tuple(
+            re.sub(r'(/api/cloud-login/ws/|/cloud-login/start\?).*', r'\1[redacted]', arg)
+            if isinstance(arg, str) and '/cloud-login/' in arg else arg for arg in record.args
+        )
+    return True
+
+
+for _name in ('uvicorn.error', 'uvicorn.access'):
+    logging.getLogger(_name).addFilter(_redact_cloud_path)
 
 
 @router.post("/api/agents/{agent_id}/cloud-login/start", response_model=Data[dict])
@@ -61,25 +77,69 @@ async def refresh_cloud_login(agent_id: int, _admin: User = Depends(require_admi
     return {"data": {"ok": True, "agent_id": agent_id}}
 
 
-async def _pipe_ws_to_tcp(websocket: WebSocket, writer: asyncio.StreamWriter) -> None:
-    try:
-        while True:
+async def _pipe_ws_to_tcp(websocket: WebSocket, writer: asyncio.StreamWriter,
+                          session: cloud_login_service.CloudLoginSession, encoded: bool) -> None:
+    first = True
+    while True:
+        if encoded:
+            data = base64.b64decode(await websocket.receive_text(), validate=True)
+        else:
             data = await websocket.receive_bytes()
-            writer.write(data)
-            await writer.drain()
-    except (WebSocketDisconnect, asyncio.CancelledError, OSError):
-        pass
+        writer.write(data)
+        await writer.drain()
+        if first:
+            logger.info('VNC agent=%s client first bytes=%s', session.agent_id, len(data))
+            first = False
 
 
-async def _pipe_tcp_to_ws(reader: asyncio.StreamReader, websocket: WebSocket) -> None:
-    try:
-        while True:
-            chunk = await reader.read(65536)
-            if not chunk:
-                break
+async def _pipe_tcp_to_ws(reader: asyncio.StreamReader, websocket: WebSocket,
+                          session: cloud_login_service.CloudLoginSession, encoded: bool) -> None:
+    async def send(chunk):
+        if encoded:
+            await websocket.send_text(base64.b64encode(chunk).decode('ascii'))
+        else:
             await websocket.send_bytes(chunk)
-    except (WebSocketDisconnect, asyncio.CancelledError, OSError):
-        pass
+
+    version = await reader.readexactly(12)
+    if not cloud_login_service.RFB_VERSION.fullmatch(version):
+        raise ValueError('invalid RFB version')
+    await send(version)
+    logger.info('VNC agent=%s server=%s bytes=%s', session.agent_id, version.decode().strip(), len(version))
+
+    # Observe the RFB 3.8 / None exchange used by x11vnc -nopw. Forward
+    # every chunk unchanged, including fragmented or coalesced handshakes.
+    prefix = bytearray()
+    offset = None
+    while True:
+        chunk = await reader.read(65536)
+        if not chunk:
+            raise EOFError
+        await send(chunk)
+        if prefix is None:
+            continue
+        prefix.extend(chunk)
+        if offset is None:
+            # SecurityTypes, SecurityResult, ServerInit (24 bytes + desktop name).
+            init = 1 + prefix[0] + 4
+            if len(prefix) < init + 24:
+                continue
+            offset = init + 24 + int.from_bytes(prefix[init + 20:init + 24], 'big')
+            logger.info('VNC agent=%s RFB ServerInit', session.agent_id)
+        while len(prefix) >= offset + 4:
+            kind = prefix[offset]
+            if kind == 0:  # FramebufferUpdate
+                logger.info('VNC agent=%s first_frame bytes=%s', session.agent_id, len(prefix) - offset)
+                session.bridge_stage = 'first_frame'
+                prefix = None
+                break
+            if kind == 2:  # Bell
+                offset += 1
+            elif kind == 3 and len(prefix) >= offset + 8:  # ServerCutText
+                offset += 8 + abs(int.from_bytes(prefix[offset + 4:offset + 8], 'big', signed=True))
+            else:
+                break
+        if prefix is not None and len(prefix) > 1024 * 1024:
+            raise ValueError('invalid RFB handshake')
 
 
 @router.websocket("/api/cloud-login/ws/{session_token}")
@@ -90,13 +150,17 @@ async def cloud_login_vnc_ws(websocket: WebSocket, session_token: str):
         await websocket.close(code=4401)
         return
     requested = websocket.headers.get("sec-websocket-protocol", "")
-    subprotocol = "binary" if "binary" in [p.strip() for p in requested.split(",")] else None
+    offered = [p.strip() for p in requested.split(',')]
+    subprotocol = next((p for p in ('binary', 'base64') if p in offered), None)
     await websocket.accept(subprotocol=subprotocol)
+    session.ws_deadline = None
+    session.bridge_stage, session.bridge_error = 'waiting_vnc', None
+    logger.info('VNC agent=%s waiting_vnc port=%s protocol=%s', session.agent_id, session.vnc_port, subprotocol or 'raw')
     reader = writer = None
     last_error = None
     for _ in range(15):
         try:
-            reader, writer = await asyncio.open_connection("127.0.0.1", session.vnc_port)
+            reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", session.vnc_port), 1)
             break
         except OSError as error:
             last_error = error
@@ -110,17 +174,37 @@ async def cloud_login_vnc_ws(websocket: WebSocket, session_token: str):
         elif last_error:
             reason += f"（{type(last_error).__name__}）"
         logger.warning("VNC bridge unavailable for agent %s: %s", session.agent_id, reason)
+        session.bridge_stage, session.bridge_error = 'error', reason
         await websocket.close(code=1013 if exit_code is None else 1011, reason=reason[:123])
         return
-    t1 = asyncio.create_task(_pipe_ws_to_tcp(websocket, writer))
-    t2 = asyncio.create_task(_pipe_tcp_to_ws(reader, websocket))
+    session.bridge_stage = 'connected'
+    logger.info('VNC agent=%s connected port=%s', session.agent_id, session.vnc_port)
+    encoded = subprotocol == 'base64'
+    tasks = [asyncio.create_task(_pipe_ws_to_tcp(websocket, writer, session, encoded)),
+             asyncio.create_task(_pipe_tcp_to_ws(reader, websocket, session, encoded))]
     try:
-        await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, timeout=12, return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            if session.bridge_stage != 'first_frame':
+                raise TimeoutError
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except Exception as error:
+        stage = session.bridge_stage
+        if isinstance(error, WebSocketDisconnect) and error.code in (1000, 1001) and stage == 'first_frame':
+            session.bridge_stage = 'waiting_vnc'
+            return
+        detail = 'RFB 握手或首帧超时' if isinstance(error, TimeoutError) else type(error).__name__
+        reason = f'VNC 画面连接失败（{stage}，端口 {session.vnc_port}）：{detail}'
+        session.bridge_stage, session.bridge_error = 'error', reason
+        logger.warning('VNC agent=%s %s', session.agent_id, reason)
+        with contextlib.suppress(RuntimeError, OSError, WebSocketDisconnect):
+            await websocket.close(code=1011, reason=detail)
     finally:
-        for task in (t1, t2):
+        for task in tasks:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        await asyncio.gather(*tasks, return_exceptions=True)
         writer.close()
         with contextlib.suppress(Exception):
             await writer.wait_closed()

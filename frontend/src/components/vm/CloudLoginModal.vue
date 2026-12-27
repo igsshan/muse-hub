@@ -31,6 +31,7 @@ const sendingText = ref(false)
 const quickInput = ref('')
 const errorMsg = ref('')
 const session = ref<CloudLoginStatusOut | null>(null)
+const bridgeLabels = { waiting_vnc: 'vm.0242', connected: 'vm.0243', first_frame: 'vm.0244', error: 'vm.0245' } as const
 const pollActive = ref(false)
 useVisibilityPoll(pollStatus, () => (props.mode === 'browse' ? 5000 : 2000), () => Boolean(props.agent) && pollActive.value)
 
@@ -62,7 +63,7 @@ async function startBrowser(resetProfile = false) {
   session.value = null
   try {
     session.value = await cloudLoginApi.start(props.agent.id, props.mode || 'login', resetProfile, props.startUrl)
-    pollActive.value = true
+    pollActive.value = session.value.status !== 'failed'
   } catch (err) {
     errorMsg.value = err instanceof ApiError ? err.message : i18nText("vm.0026")
   } finally {
@@ -185,6 +186,12 @@ watch(
         </div>
       </div>
 
+      <div v-if="session?.active && (session.bridge_stage || session.error)"
+        class="shrink-0 px-5 py-1 text-xs break-words" :class="session.error ? 'text-[#B42318]' : 'text-[#52525B]'" role="status">
+        <span v-if="session.bridge_stage">{{ $t(bridgeLabels[session.bridge_stage]) }}</span>
+        <span v-if="session.error"> {{ session.error }}</span>
+      </div>
+
       <!-- 中文输入法无痛远程输入条（先点下方输入框，再在这里输入/粘贴填入） -->
       <div
         v-if="session?.vnc_url && session?.status !== 'captured'"
@@ -237,7 +244,7 @@ watch(
           </div>
         </div>
         <div v-else-if="!loading && (session?.status === 'closed' || session?.status === 'failed')" class="max-w-md bg-white rounded-xl p-5 text-center space-y-3">
-          <p class="text-sm font-medium text-[#111113]">{{ session?.message || $t('vm.0044') }}</p>
+          <p class="text-sm font-medium text-[#111113] break-words max-h-[45vh] overflow-auto">{{ session?.error || session?.message || $t('vm.0044') }}</p>
           <div class="flex justify-center gap-2">
             <button class="px-3.5 py-1.5 rounded-md bg-[#18181B] text-white text-xs font-medium" @click="startBrowser(false)">{{ $t('vm.0045') }}</button>
             <button class="px-3.5 py-1.5 rounded-md border border-[#FECACA] text-[#B42318] text-xs font-medium" @click="startBrowser(true)">{{ $t('vm.0046') }}</button>
