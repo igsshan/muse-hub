@@ -1,5 +1,6 @@
 """Muse subscription and quota endpoint adapter."""
 
+import heapq
 import json
 import logging
 import re
@@ -19,7 +20,10 @@ from app.services.muse_direct.transport import _default_proxy, _proxy_environmen
 logger = logging.getLogger("muse.quota")
 _action_id = MUSE_SUBSCRIPTION_ACTION_ID
 _discover_after = 0.0
-_REFERENCE = re.compile(r'''createServerReference\s*\)?\s*\(\s*["']([a-fA-F0-9]{40}(?:[a-fA-F0-9]{2})?)["']''')
+_TOPIC = re.compile(r'subscription|usage|quota|billing|settings', re.I)
+_ACTION_ID = re.compile(r'(?:(?<!\w)|(?<=\$ACTION_ID_))([a-fA-F0-9]{40}(?:[a-fA-F0-9]{2})?)(?!\w)')
+_LAZY_CHUNK = re.compile(r'(?<![\w./])(?:/?_next/|(?=static/chunks/))(static/(?:[\w.~-]+/)*[\w.~-]+\.js)\b')
+_MAX_CHUNKS = 128
 
 
 def _chunk_urls(html: str) -> list[str]:
@@ -42,14 +46,26 @@ def _chunk_urls(html: str) -> list[str]:
     return urls
 
 
-def _subscription_references(js: str) -> dict[str, int]:
+def _subscription_references(js: str, *, inline: bool = False) -> dict[str, int]:
     """Rank action-id shaped strings near subscription keywords.
 
     Turbopack/immutable chunks may not contain createServerReference calls,
     so accept any quoted 40/42-char hex id with keyword context nearby.
     """
     scores = {}
-    for match in re.finditer(r'["\']([a-fA-F0-9]{40}(?:[a-fA-F0-9]{2})?)["\']', js):
+    for match in _ACTION_ID.finditer(js):
+        prefix = js[max(0, match.start() - 80):match.start()]
+        # HTML also contains account IDs and asset hashes. Only consider
+        # action markers, server references and Flight's {id, bound} records.
+        suffix = js[match.end():match.end() + 40]
+        quoted = prefix.endswith(('"', "'", '`')) and suffix.startswith(prefix[-1])
+        reference = (prefix.endswith('$ACTION_ID_') or
+                     re.search(r'(?:actionId|Next-Action)\s*[:=]\s*$', prefix, re.I))
+        if inline and quoted:
+            reference = (re.search(r'createServerReference\s*\)?\s*\(\s*$', prefix[:-1]) or
+                         (re.search(r'"id"\s*:\s*"$', prefix) and re.match(r'"\s*,\s*"bound"\s*:', suffix)))
+        if not reference and (inline or not quoted):
+            continue
         context = js[max(0, match.start() - 320):match.end() + 320]
         near = js[max(0, match.start() - 80):match.end() + 80]
         if re.search(r'(cancel|delete|update|change|create|set|buy|reset)\w*(subscription|usage|quota)', near, re.I):
@@ -67,7 +83,26 @@ def _discover_candidates(cookies: dict | None = None) -> list[str]:
     headers = {k: v for k, v in _subscription_headers().items() if k.startswith(('sec-ch-', 'Accept-Language', 'Referer', 'User-Agent'))}
     deadline = time.monotonic() + 25
     scores = {}
-    fetched = 0
+    attempted = fetched = keyword_chunks = ids = page_ids = 0
+    queue = []
+    seen = set()
+
+    def enqueue(url):
+        path = urlsplit(url).path
+        if path not in seen and '..' not in path.split('/'):
+            seen.add(path)
+            heapq.heappush(queue, (not _TOPIC.search(path), len(seen), url))
+
+    def scan(text, *, inline=False):
+        # A usage.js path prioritizes a fetch, not an unrelated adjacent ID.
+        def queue_path(match):
+            enqueue(MUSE_WEB_ORIGIN + '/_next/' + match[1])
+            return ' ' * len(match[0])
+
+        content = _LAZY_CHUNK.sub(queue_path, text)
+        for key, score in _subscription_references(content, inline=inline).items():
+            scores[key] = max(score, scores.get(key, 0))
+
     try:
         # Authenticated shell: the subscription chunk is usually lazy-loaded
         # after login and absent from the anonymous landing page.
@@ -75,30 +110,31 @@ def _discover_candidates(cookies: dict | None = None) -> list[str]:
             page = client.get(MUSE_WEB_ORIGIN + '/')
             if page.status_code != 200:
                 return []
-            queue = _chunk_urls(page.text)
-            seen = set(queue)
-            while queue and fetched < 64 and time.monotonic() < deadline:
-                url = queue.pop(0)
-                fetched += 1
+            for url in _chunk_urls(page.text):
+                enqueue(url)
+            html = page.text.replace(r'\"', '"').replace(r'\/', '/')
+            page_ids = len(_ACTION_ID.findall(html))
+            scan(html, inline=True)
+            while queue and attempted < _MAX_CHUNKS and time.monotonic() < deadline:
+                _, _, url = heapq.heappop(queue)
+                attempted += 1
                 try:
                     chunk = client.get(url)
                 except httpx.HTTPError:
                     continue
                 if chunk.status_code != 200:
                     continue
-                for key, score in _subscription_references(chunk.text).items():
-                    scores[key] = max(score, scores.get(key, 0))
-                # Follow webpack chunk references to lazy chunks.
-                for rel in re.findall(r'_next/static/[A-Za-z0-9_./-]+\.js', chunk.text):
-                    nxt = MUSE_WEB_ORIGIN + '/' + rel
-                    if nxt not in seen:
-                        seen.add(nxt)
-                        queue.append(nxt)
+                fetched += 1
+                keyword_chunks += bool(_TOPIC.search(chunk.text) or 'includeAgreement' in chunk.text)
+                ids += len(_ACTION_ID.findall(chunk.text))
+                scan(chunk.text)
     except (httpx.HTTPError, ValueError):
         return []
     ranked = sorted(scores.items(), key=lambda kv: -kv[1])
-    logger.warning('Muse quota action discovery: fetched %d chunk(s), %d candidate(s), top scores %s',
-                   fetched, len(ranked), [score for _, score in ranked[:8]])
+    logger.warning('Muse quota action discovery: fetched %d chunk(s), attempted=%d pending=%d '
+                   'keyword_chunks=%d id_strings=%d page_ids=%d, %d candidate(s), top scores %s',
+                   fetched, attempted, len(queue), keyword_chunks, ids, page_ids,
+                   len(ranked), [score for _, score in ranked[:8]])
     return [key for key, _ in ranked]
 
 

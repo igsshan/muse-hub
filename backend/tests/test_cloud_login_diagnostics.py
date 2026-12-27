@@ -4,12 +4,77 @@ import asyncio
 import logging
 import os
 import time
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+import pytest
 from fastapi import WebSocketDisconnect
 
 from app.routes import cloud_login
 from app.services import cloud_login_service
+
+
+def test_vnc_probe_distinguishes_connection_and_fragmented_banner(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sock.recv.side_effect = [TimeoutError(), b'RFB ', b'003.008\n']
+    connect = Mock(side_effect=[ConnectionRefusedError(), sock, sock])
+    monkeypatch.setattr(cloud_login_service.socket, 'create_connection', connect)
+    assert not cloud_login_service._vnc_ready(5927)
+    assert not cloud_login_service._vnc_ready(5927)
+    assert cloud_login_service._vnc_ready(5927)
+    assert all(call.args[0] == ('127.0.0.1', 5927) for call in connect.call_args_list)
+    assert 'connect=ConnectionRefusedError' in caplog.text
+    assert 'recv=TimeoutError' in caplog.text and 'RFB 003.008' in caplog.text
+
+
+def test_vnc_timeout_only_fails_on_confirmed_exit(monkeypatch, caplog):
+    proc = Mock(pid=17)
+    proc.poll.return_value = None
+    monkeypatch.setattr(cloud_login_service, '_stderr_tail', lambda *_: 'test')
+    wait = cloud_login_service._wait_ready
+    wait(proc, 'x11vnc', lambda: False, 'unused', timeout=0, advisory=True)
+    assert 'WS bridge' in caplog.text
+    with pytest.raises(RuntimeError, match='启动超时'):
+        wait(proc, 'Chromium CDP', lambda: False, 'unused', timeout=0)
+    proc.poll.return_value = 1
+    with pytest.raises(RuntimeError, match='退出码 1'):
+        wait(proc, 'x11vnc', lambda: False, 'unused', timeout=0, advisory=True)
+
+
+def test_x_socket_must_accept_connections(monkeypatch, tmp_path):
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sock.connect.side_effect = [ConnectionRefusedError(), None]
+    monkeypatch.setattr(cloud_login_service.socket, 'socket', Mock(return_value=sock))
+    assert not cloud_login_service._x_ready(tmp_path)
+    assert cloud_login_service._x_ready(tmp_path)
+
+
+def test_spawn_uses_selected_port_and_continues_after_silent_vnc(monkeypatch, tmp_path, caplog):
+    service = cloud_login_service
+    monkeypatch.setattr(service, 'find_chromium_binary', lambda: 'chrome')
+    monkeypatch.setattr(service.shutil, 'which', lambda name: name if name != 'openbox' else None)
+    monkeypatch.setattr(service, 'profile_dir', lambda _: tmp_path / 'profile')
+    monkeypatch.setattr(service, 'Path', lambda _: tmp_path / 'X11')
+    monkeypatch.setattr(service, '_cloud_log_path', lambda _: 'unused')
+    monkeypatch.setattr(service, '_capture_stderr', Mock())
+    monkeypatch.setattr(service, '_x_ready', lambda _: True)
+    monkeypatch.setattr(service, '_cdp_ready', lambda _: True)
+    probe = Mock(return_value=False)
+    monkeypatch.setattr(service, '_vnc_ready', probe)
+    clock = Mock(monotonic=Mock(side_effect=range(20)))
+    monkeypatch.setattr(service, 'time', clock)
+    spawn = Mock(side_effect=lambda args, **kw: Mock(args=args, pid=17, poll=Mock(return_value=None)))
+    monkeypatch.setattr(service.subprocess, 'Popen', spawn)
+    caplog.set_level(logging.INFO)
+    _, vnc, chrome = service._spawn_browser_stack(90, 5927, 9222, 2, '')
+    assert vnc.args[vnc.args.index('-rfbport') + 1] == '5927'
+    assert vnc.args[vnc.args.index('-listen') + 1] == '127.0.0.1'
+    assert '-no6' in vnc.args and '-nolookup' in vnc.args
+    probe.assert_called_once_with(5927)
+    assert 'requested listen=127.0.0.1:5927' in caplog.text
+    assert chrome.args[0] == 'chrome' and not vnc.terminate.called
 
 
 def test_startup_failure_names_process_and_exit_code(monkeypatch):

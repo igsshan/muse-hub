@@ -188,3 +188,60 @@ def test_discovery_does_not_cache_unparseable_200(monkeypatch):
     with pytest.raises(subscription.MuseDirectError, match='格式异常|409'):
         subscription.fetch_subscription(agent)
     assert subscription._action_id == subscription.MUSE_SUBSCRIPTION_ACTION_ID
+
+
+def test_discovery_prioritizes_lazy_chunks_and_counts_successes(monkeypatch, caplog):
+    calls = []
+    correct = 'a' * 42
+    other = 'b' * 40
+
+    def get(request):
+        path = request.url.path
+        calls.append(path)
+        assert request.url.host == 'muse.ai'
+        if path == '/':
+            scripts = ''.join(f'<script src="/_next/static/{i}.js"></script>' for i in range(130))
+            return httpx.Response(200, text=scripts + '<script src="/_next/static/settings.js"></script>')
+        if path.endswith('settings.js'):
+            return httpx.Response(200, text=f'"{other}";"static";"/_next/static/billing/usage.js"')
+        if path.endswith('usage.js'):
+            return httpx.Response(200, text=f'getSubscription(`{correct}`)')
+        return httpx.Response(404)
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: client(transport=httpx.MockTransport(get), **kw))
+    monkeypatch.setattr(subscription, '_MAX_CHUNKS', 3)
+    assert subscription._discover_candidates({'session': 'private-cookie'}) == [correct]
+    assert calls == ['/', '/_next/static/settings.js', '/_next/static/billing/usage.js', '/_next/static/0.js']
+    assert 'fetched 2 chunk(s), attempted=3' in caplog.text
+    assert 'keyword_chunks=2 id_strings=2' in caplog.text
+    assert correct not in caplog.text and 'private-cookie' not in caplog.text
+
+
+def test_discovery_inline_flight_and_form_skip_ordinary_ids(monkeypatch):
+    flight, form, unrelated = ('a' * 42, 'b' * 40, 'c' * 42)
+    html = (r'<script>self.__next_f.push([1,"getSubscription {\"id\":\"' + flight +
+            r'\",\"bound\":null}"])</script>' + f'<input name="$ACTION_ID_{form}">' +
+            f'<div id="{unrelated}">quota</div>')
+    client = httpx.Client
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=html))
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: client(transport=transport, **kw))
+    assert set(subscription._discover_candidates()) == {flight, form}
+
+
+def test_discovery_limits_candidate_posts(monkeypatch):
+    agent = SimpleNamespace(muse_cookie_enc='enc', muse_proxy_url='http://proxy.invalid')
+    monkeypatch.setattr(subscription, 'decrypt_secret', lambda _: 'hatch_sess=mock')
+    monkeypatch.setattr(subscription, '_action_id', subscription.MUSE_SUBSCRIPTION_ACTION_ID)
+    monkeypatch.setattr(subscription, '_discover_after', 0)
+    monkeypatch.setattr(subscription, '_discover_candidates', lambda _: [f'{n:040x}' for n in range(10)])
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(kwargs['headers']['Next-Action'])
+        return httpx.Response(409)
+
+    monkeypatch.setattr(httpx, 'post', post)
+    with pytest.raises(subscription.MuseDirectError, match='409'):
+        subscription.fetch_subscription(agent)
+    assert calls[1:] == [f'{n:040x}' for n in range(8)]
