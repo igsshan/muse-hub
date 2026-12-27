@@ -1,6 +1,8 @@
 """Muse subscription and quota endpoint adapter."""
 
 import json
+import logging
+import re
 
 import httpx
 
@@ -10,6 +12,18 @@ from app.services.muse_direct.constants import MUSE_SUBSCRIPTION_ACTION_ID, MUSE
 from app.services.muse_direct.cookies import normalize_cookies
 from app.services.muse_direct.errors import MuseAuthError, MuseDirectError
 from app.services.muse_direct.transport import _default_proxy, _proxy_environment, _translate
+
+logger = logging.getLogger("muse.quota")
+
+
+def _safe_upstream_detail(text: str, secrets: dict[str, str] | None = None) -> str:
+    """Keep upstream diagnostics useful without retaining credential-shaped values."""
+    detail = re.sub(r"(?i)(cookie|set-cookie|authorization|token|secret)([\"']?\s*[=:]\s*[\"']?)[^,;\s\"']+", r"\1\2[redacted]", text)
+    for value in (secrets or {}).values():
+        if value:
+            detail = detail.replace(value, "[redacted]")
+    detail = " ".join(detail.split())
+    return detail[:500] or "上游未提供错误详情"
 
 
 def _subscription_headers() -> dict[str, str]:
@@ -81,7 +95,9 @@ def fetch_subscription(agent) -> dict:
     if response.status_code in (401, 403):
         raise MuseDirectError("Muse 额度接口拒绝访问，可能 Muse 页面版本已更新")
     if response.status_code >= 400:
-        raise MuseDirectError(f"Muse 额度接口返回 HTTP {response.status_code}")
+        detail = _safe_upstream_detail(response.text, pairs)
+        logger.warning("Muse quota upstream HTTP %s: %s", response.status_code, detail)
+        raise MuseDirectError(f"Muse 额度接口返回 HTTP {response.status_code}：{detail}")
     return _parse_subscription_action(response.text)
 
 

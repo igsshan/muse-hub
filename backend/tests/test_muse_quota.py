@@ -1,6 +1,9 @@
 """Tests for Reading a direct Muse account's remaining allowance."""
 
+import contextlib
+
 from app.services import muse_direct_client
+from app.services.muse_direct import subscription
 
 SAMPLE = {
     "subscriptionType": "FREE",
@@ -92,3 +95,25 @@ def test_muse_quota_bulk_keeps_cookie_failure_per_account(client, admin_headers,
     assert row["ok"] is False
     assert row["error_code"] == "cookie_expired"
     assert row["quota"] is None
+
+
+def test_quota_http_error_includes_redacted_upstream_body(monkeypatch):
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(muse_cookie_enc="enc", muse_proxy_url=None)
+
+    class Response:
+        status_code = 409
+        text = '{"error":"request conflict","token":"secret-value"}'
+
+    monkeypatch.setattr(subscription.httpx, "post", lambda *_args, **_kwargs: Response())
+    monkeypatch.setattr(subscription, "decrypt_secret", lambda _value: "hatch_sess=private-cookie")
+    monkeypatch.setattr(subscription, "_proxy_environment", lambda _proxy: contextlib.nullcontext())
+    try:
+        subscription.fetch_subscription(agent)
+    except muse_direct_client.MuseDirectError as error:
+        assert "HTTP 409" in str(error)
+        assert "request conflict" in str(error)
+        assert "secret-value" not in str(error)
+    else:
+        raise AssertionError("expected upstream error")

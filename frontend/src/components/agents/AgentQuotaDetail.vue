@@ -39,7 +39,7 @@ const ERROR_TEXT: Record<string, string> = {
 const errorText = computed(() => {
   if (!props.row) return i18nText("agents.0208")
   if (props.row.ok && quota.value) return ''
-  return ERROR_TEXT[props.row.error_code || ''] || i18nText("agents.0209")
+  return props.row.error_message || ERROR_TEXT[props.row.error_code || ''] || i18nText("agents.0209")
 })
 </script>
 

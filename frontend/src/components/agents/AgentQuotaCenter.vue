@@ -116,10 +116,11 @@ function clearRefreshing(ids: number[]) {
 async function fetchQuota(row: AgentMuseQuotaRowOut) {
   try {
     const quota = await agentApi.getMuseQuota(row.agent_id)
-    updateRow(row.agent_id, { ...row, ok: true, error_code: null, quota })
+    updateRow(row.agent_id, { ...row, ok: true, error_code: null, error_message: null, quota })
   } catch (err) {
     const errorCode = err instanceof ApiError && err.status === 401 ? 'cookie_expired' : 'upstream_error'
-    updateRow(row.agent_id, { ...row, ok: false, error_code: errorCode, quota: null })
+    const errorMessage = err instanceof Error ? err.message : String(err)
+    updateRow(row.agent_id, { ...row, ok: false, error_code: errorCode, error_message: errorMessage, quota: null })
   }
 }
 
@@ -270,7 +271,7 @@ watch(
                       <span>{{ $t('agents.0159') }}{{ rowRemaining(row) }}%</span>
                     </div>
                   </template>
-                  <p v-else class="mt-1 text-[10px] text-[#B91C1C] truncate">{{ row.error_code === 'cookie_expired' ? $t('agents.0199') : $t('agents.0200') }}</p>
+                  <p v-else class="mt-1 text-[10px] text-[#B91C1C] truncate" :title="row.error_message || undefined">{{ row.error_message || (row.error_code === 'cookie_expired' ? $t('agents.0199') : $t('agents.0200')) }}</p>
                 </div>
               </div>
             </button>

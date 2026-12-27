@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -13,6 +14,7 @@ from app.schemas.common import Data
 from app.services import cloud_login_cdp, cloud_login_service
 
 router = APIRouter(tags=["cloud-login"])
+logger = logging.getLogger("muse.cloud_login.ws")
 
 
 @router.post("/api/agents/{agent_id}/cloud-login/start", response_model=Data[dict])
@@ -91,14 +93,24 @@ async def cloud_login_vnc_ws(websocket: WebSocket, session_token: str):
     subprotocol = "binary" if "binary" in [p.strip() for p in requested.split(",")] else None
     await websocket.accept(subprotocol=subprotocol)
     reader = writer = None
+    last_error = None
     for _ in range(15):
         try:
             reader, writer = await asyncio.open_connection("127.0.0.1", session.vnc_port)
             break
-        except OSError:
+        except OSError as error:
+            last_error = error
             await asyncio.sleep(0.25)
     if reader is None or writer is None:
-        await websocket.close(code=1011)
+        proc = next((proc for proc in session.procs if proc.args and "x11vnc" in str(proc.args[0])), None)
+        exit_code = proc.poll() if proc else None
+        reason = f"x11vnc 端口 {session.vnc_port} 不可达"
+        if exit_code is not None:
+            reason += f"（进程退出码 {exit_code}）"
+        elif last_error:
+            reason += f"（{type(last_error).__name__}）"
+        logger.warning("VNC bridge unavailable for agent %s: %s", session.agent_id, reason)
+        await websocket.close(code=1013 if exit_code is None else 1011, reason=reason[:123])
         return
     t1 = asyncio.create_task(_pipe_ws_to_tcp(websocket, writer))
     t2 = asyncio.create_task(_pipe_tcp_to_ws(reader, websocket))

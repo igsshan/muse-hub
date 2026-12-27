@@ -92,6 +92,7 @@ export interface AgentMuseQuotaRowOut {
   display_name: string
   ok: boolean
   error_code: string | null
+  error_message?: string | null
   quota: AgentMuseQuotaOut | null
 }
 export interface AgentMuseInviteRewardOut {

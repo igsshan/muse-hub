@@ -255,18 +255,18 @@ def get_muse_quotas(db: Session) -> list[dict]:
         try:
             quota = get_muse_quota(db, agent_id)
             rows.append({"agent_id": agent_id, "handle": handle, "display_name": display_name,
-                         "ok": True, "error_code": None, "quota": quota})
-        except UnauthorizedError:
+                         "ok": True, "error_code": None, "error_message": None, "quota": quota})
+        except UnauthorizedError as exc:
             rows.append({"agent_id": agent_id, "handle": handle, "display_name": display_name,
-                         "ok": False, "error_code": "cookie_expired", "quota": None})
-        except (AppError, ConflictError):
+                         "ok": False, "error_code": "cookie_expired", "error_message": str(exc), "quota": None})
+        except (AppError, ConflictError) as exc:
             rows.append({"agent_id": agent_id, "handle": handle, "display_name": display_name,
-                         "ok": False, "error_code": "upstream_error", "quota": None})
+                         "ok": False, "error_code": "upstream_error", "error_message": str(exc), "quota": None})
         except Exception:  # noqa: BLE001 - one bad account must not hide the rest
             db.rollback()
             logger.exception("unexpected quota failure for agent %s", agent_id)
             rows.append({"agent_id": agent_id, "handle": handle, "display_name": display_name,
-                         "ok": False, "error_code": "upstream_error", "quota": None})
+                         "ok": False, "error_code": "upstream_error", "error_message": "读取额度时发生内部错误", "quota": None})
     return rows
 
 
