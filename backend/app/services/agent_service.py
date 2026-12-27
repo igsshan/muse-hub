@@ -179,6 +179,7 @@ def update_muse_credentials(
         db.commit()
         raise UnauthorizedError("Muse Cookie 已失效，请更新后重试") from exc
     except Exception as exc:
+        logger.exception("credential validation failed for agent %s", agent_id)
         db.rollback()
         raise ConflictError("Muse 凭据校验失败，请检查 Cookie 或代理") from exc
     agent.status = "idle"

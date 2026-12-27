@@ -28,6 +28,9 @@ engine = create_engine(
     DATABASE_URL,
     connect_args={"check_same_thread": False},
     pool_pre_ping=True,
+    pool_size=20,
+    max_overflow=40,
+    pool_timeout=60,
 )
 
 
