@@ -189,7 +189,7 @@ def test_bridge_rfb_server_sends_banner_and_first_frame(monkeypatch, caplog):
         }
         ws = WebSocket(scope, receive_asgi, send_asgi)
         await asyncio.wait_for(cloud_login.cloud_login_vnc_ws(ws, session.token), 2)
-        assert fake_writer.writes == [version, b'\x01']
+        assert fake_writer.writes == [version, b'\x01', b'\x03\x00' + bytes(8)]
         assert fake_writer.closed
         forwarded = b''.join(message.get('bytes', b'') for message in sent if message['type'] == 'websocket.send')
         assert forwarded == version + security + bytes(4) + server_init + frame
