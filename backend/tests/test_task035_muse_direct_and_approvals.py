@@ -281,6 +281,50 @@ def test_dm_side_chat_list_filters_primary_and_selection_binds(client, admin_hea
         assert member.meta_session_id == "side-old"
 
 
+def test_side_chat_history_materializes_and_reuses_media(client, admin_headers, agent_factory, monkeypatch, tmp_path):
+    from app.services import media_service
+    from app.services.muse_direct import vm_media_ops
+
+    monkeypatch.setattr(muse_direct_client, "validate_credentials", lambda *_: True)
+    agent = agent_factory(transport="muse_direct", muse_cookie="hatch_sess=side-media")
+    dm = _data(client.post(f"/api/channels/dm/{agent['id']}", headers=admin_headers))
+    url = f"/api/channels/{dm['id']}/side-chats/side-media/messages"
+    monkeypatch.setattr(muse_direct_client, "list_meta_sessions", lambda *_: [{"session_id": "side-media"}])
+    image = "sandbox://your_files/photo.png"
+    video = "sandbox://your_files/clip.mp4"
+    events = [
+        {"seq": 1, "event_name": "message.assistant", "payload": {
+            "message_id": "v1", "display_text": "clip", "data": {"videos": [{"path": video}]},
+        }},
+        {"seq": 2, "event_name": "message.assistant", "payload": {"data": {"images": [{"path": image}]}}},
+    ]
+    monkeypatch.setattr(muse_direct_client, "list_chat_events", lambda *args, **kwargs: events)
+    monkeypatch.setattr(media_service, "uploads_dir", lambda: tmp_path)
+    monkeypatch.setattr(vm_media_ops, "stat_vm_file", lambda *_: None)
+    downloads = []
+    monkeypatch.setattr(muse_direct_client, "download_vm_file", lambda _, ref: downloads.append(ref) or ref.encode())
+
+    def history():
+        return _data(client.get(url, headers=admin_headers))["items"]
+
+    first = history()
+    assert [row["content"] for row in first] == ["clip", ""]
+    assert first[0]["meta"]["native_message_id"] == "v1"
+    clip, photo = [row["meta"]["attachments"][0] for row in first]
+    assert (clip["kind"], clip["mime"]) == ("video", "video/mp4")
+    assert (photo["kind"], photo["mime"]) == ("image", "image/png")
+    for att, ref in [(clip, video), (photo, image)]:
+        assert att["url"] == f"/api/media/{att['file_id']}"
+        assert att["filename"] == ref.rsplit("/", 1)[-1]
+        assert client.get(att["url"], headers=admin_headers).content == ref.encode()
+
+    assert [row["meta"] for row in history()] == [row["meta"] for row in first]
+    assert downloads == [video, image]
+    (tmp_path / photo["file_id"]).unlink()
+    assert history()[1]["meta"]["attachments"][0]["file_id"] != photo["file_id"]
+    assert downloads == [video, image, image]
+
+
 def test_muse_direct_runner_pool_task_executes_once(client, admin_headers, agent_factory, monkeypatch):
     first = agent_factory(transport="muse_direct", muse_cookie="hatch_sess=pool-one")
     second = agent_factory(transport="muse_direct", muse_cookie="hatch_sess=pool-two")

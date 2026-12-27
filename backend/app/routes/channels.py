@@ -38,6 +38,8 @@ from app.services import (
     message_service, muse_direct_client, native_ops_service, router_service, secret_service,
 )
 
+from app.services.muse_direct_runtime.attachments import side_chat_attachments
+
 logger = logging.getLogger("muse.channels")
 
 router = APIRouter(
@@ -70,9 +72,17 @@ def _dm_agent_and_member(db: Session, channel_id: int):
     return channel, agent, member
 
 
-def _side_chat_message(event: dict, agent, channel_id: int) -> dict | None:
+def _side_chat_message(event: dict, agent, channel_id: int, session_id: str) -> dict | None:
     rich = muse_direct_client.rich_message(event)
-    if not rich or not str(rich.get("text") or "").strip():
+    if not rich:
+        return None
+    text = str(rich.get("text") or "")
+    seq = int(event.get("seq") or rich.get("seq") or 0)
+    meta = {key: rich[key] for key in ("choices", "card", "native_message_id") if rich.get(key)}
+    if rich.get("files"):
+        message_id = rich.get("native_message_id") or f"seq:{seq}"
+        meta["attachments"] = side_chat_attachments(agent, session_id, message_id, rich["files"])
+    if not text.strip() and not meta.get("attachments"):
         return None
     payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
     event_name = str(event.get("event_name") or "")
@@ -82,14 +92,13 @@ def _side_chat_message(event: dict, agent, channel_id: int) -> dict | None:
         created_at = datetime.fromtimestamp(float(created_ms) / 1000, tz=timezone.utc).isoformat() if created_ms else datetime.now(timezone.utc).isoformat()
     except (TypeError, ValueError, OSError):
         created_at = datetime.now(timezone.utc).isoformat()
-    seq = int(event.get("seq") or rich.get("seq") or 0)
     return {
         "id": -max(seq, 1), "channel_id": channel_id, "thread_id": None,
         "sender_type": "human" if user_message else "agent",
         "sender_id": None if user_message else agent.id,
         "sender_name": str(payload.get("sender_name") or payload.get("author") or ("主人" if user_message else agent.handle)),
-        "msg_type": "chat", "content": rich["text"], "mentions": [], "task_id": None,
-        "hop_count": 0, "meta": {key: rich[key] for key in ("choices", "files", "card", "native_message_id") if rich.get(key)},
+        "msg_type": "chat", "content": text, "mentions": [], "task_id": None,
+        "hop_count": 0, "meta": meta,
         "created_at": created_at,
     }
 
@@ -228,7 +237,7 @@ def get_dm_side_chat_history(channel_id: int, session_id: str, db: Session = Dep
     if not any(row.get("session_id") == session_id and not row.get("is_primary") for row in sessions):
         raise NotFoundError("旁聊不存在或已不可用")
     events = sorted(muse_direct_client.list_chat_events(agent, session_id=session_id, limit=200), key=lambda event: int(event.get("seq") or 0))
-    messages = [message for event in events if (message := _side_chat_message(event, agent, channel_id)) is not None]
+    messages = [message for event in events if (message := _side_chat_message(event, agent, channel_id, session_id)) is not None]
     return {"data": {"items": messages, "session_id": session_id}}
 
 

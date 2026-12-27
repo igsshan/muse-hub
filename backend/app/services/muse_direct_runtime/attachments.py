@@ -1,9 +1,13 @@
 """Attachment staging and VM artifact materialization."""
 
+import hashlib
+import json
 import mimetypes
 import re
+from threading import Lock
 
 from app.core.config import settings
+from app.core.exceptions import NotFoundError
 from app.models import Agent, Message
 from app.services import media_service, muse_direct_client
 from app.services.muse_direct import vm_media_ops
@@ -13,6 +17,7 @@ _MEDIA_NAME_RE = re.compile(
     r"(?:media-generation-[\w.-]+|your_files/[\w./-]+)\.(?:mp4|webm|mov|png|jpg|jpeg|webp|gif|pdf)"
 )
 _VIDEO_EXTENSIONS = {"mp4", "webm", "mov"}
+_HISTORY_LOCKS = [Lock() for _ in range(64)]
 
 
 def _attachment_limit(name: str) -> int:
@@ -52,9 +57,7 @@ def _vm_direct_attachment(agent: Agent, ref: str, name: str, mime: str, size: in
         "source": "vm_direct",
     }
 
-def _save_vm_attachments(agent: Agent, files: list) -> list[dict]:
-    """Download Meta VM files locally (video <=150MB) with path dedupe."""
-    saved: list[dict] = []
+def _unique_vm_files(files: list):
     seen: set[str] = set()
     for item in files[:12]:
         if not isinstance(item, dict) or not item.get("path"):
@@ -67,6 +70,42 @@ def _save_vm_attachments(agent: Agent, files: list) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
+        yield key, item
+
+
+def side_chat_attachments(agent: Agent, session_id: str, message_id: str, files: list) -> list[dict]:
+    """Index local media IDs by native message and path without storing chat text."""
+    saved = []
+    for key, item in _unique_vm_files(files):
+        identity = json.dumps([agent.id, session_id, message_id, key])
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        # Bound lock count while coalescing simultaneous opens of the same file.
+        index = media_service.uploads_dir() / f".side-chat-{digest}"
+        with _HISTORY_LOCKS[int(digest[:2], 16) % len(_HISTORY_LOCKS)]:
+            try:
+                file_id = index.read_text(encoding="ascii")
+                file_path, metadata = media_service.get_file_path(file_id)
+                if file_path.stat().st_size != metadata["size"]:
+                    raise NotFoundError("文件不存在")
+            except (OSError, ValueError, NotFoundError):
+                rows = _save_vm_attachments(agent, [item])
+                saved.extend(rows)
+                if rows and rows[0].get("source") != "vm_direct":
+                    try:
+                        with index.open("x", encoding="ascii") as cache_file:
+                            cache_file.write(rows[0]["file_id"])
+                    except OSError as error:
+                        logger.warning("side chat attachment index write failed: %s", error)
+            else:
+                saved.append(metadata)
+    return saved
+
+
+def _save_vm_attachments(agent: Agent, files: list) -> list[dict]:
+    """Download Meta VM files locally (video <=150MB) with path dedupe."""
+    saved: list[dict] = []
+    for _, item in _unique_vm_files(files):
+        ref = str(item["path"])
         path_name = ref.rstrip("/").rsplit("/", 1)[-1]
         name = path_name if "." in path_name else str(item.get("label") or path_name or "file")
         mime = str(item.get("mime") or "application/octet-stream")
@@ -207,6 +246,7 @@ def _stage_trigger_attachments(agent: Agent, trigger: Message | None) -> str:
 
 
 __all__ = [
+    "side_chat_attachments",
     "_vm_direct_attachment",
     "_save_vm_attachments",
     "sniff_reply_vm_files",
