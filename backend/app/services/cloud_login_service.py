@@ -287,6 +287,14 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
         raise ConflictError("当前运行环境未启用云端浏览器（需在 Docker 容器内使用）")
     pdir = profile_dir(agent_id)
     pdir.mkdir(parents=True, exist_ok=True)
+    # A previous container/hostname leaves a stale singleton lock in the
+    # persisted profile; Chromium then refuses to start ("profile appears
+    # to be in use by another Chromium process on another computer").
+    # Sessions for one agent are serialized by the caller, so clearing the
+    # lock files before spawn is safe.
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        with contextlib.suppress(OSError):
+            (pdir / lock_name).unlink()
     x_socket_dir = Path("/tmp/.X11-unix")
     x_socket_dir.mkdir(mode=0o1777, parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
