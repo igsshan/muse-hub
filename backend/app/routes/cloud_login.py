@@ -5,6 +5,7 @@ import base64
 import contextlib
 import logging
 import re
+import struct
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -112,7 +113,7 @@ async def _pipe_ws_to_tcp(websocket: WebSocket, writer: asyncio.StreamWriter,
         await writer.drain()
 
 
-async def _pipe_tcp_to_ws(reader: asyncio.StreamReader, websocket: WebSocket,
+async def _pipe_tcp_to_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, websocket: WebSocket,
                           session: cloud_login_service.CloudLoginSession, encoded: bool) -> None:
     async def send(chunk: bytes) -> None:
         if encoded:
@@ -144,7 +145,10 @@ async def _pipe_tcp_to_ws(reader: asyncio.StreamReader, websocket: WebSocket,
             await send(version)
             logger.info('VNC agent=%s server=%s bytes=%s', session.agent_id, version.decode().strip(), len(version))
             phase = '等待 RFB ServerInit'
-            pending = await _forward_server_init(reader, send)
+            pending, width, height = await _forward_server_init(reader, send)
+            # noVNC sometimes waits for a change before requesting; force a full frame.
+            writer.write(struct.pack('>BBHHHH', 3, 0, 0, 0, width, height))
+            await writer.drain()
             logger.info('VNC agent=%s RFB ServerInit elapsed=%.3fs', session.agent_id, loop.time() - started)
         phase = 'RFB 首帧'
         async with asyncio.timeout(RFB_FRAME_TIMEOUT):
@@ -158,7 +162,7 @@ async def _pipe_tcp_to_ws(reader: asyncio.StreamReader, websocket: WebSocket,
     raise EOFError
 
 
-async def _forward_server_init(reader: asyncio.StreamReader, send) -> bytearray:
+async def _forward_server_init(reader: asyncio.StreamReader, send) -> tuple[bytearray, int, int]:
     # RFB 3.8 / None (-nopw): SecurityTypes, SecurityResult, ServerInit.
     # Forward each fragment immediately so the client can answer each step.
     prefix = bytearray()
@@ -175,7 +179,8 @@ async def _forward_server_init(reader: asyncio.StreamReader, send) -> bytearray:
         if end > RFB_PREFIX_LIMIT:
             raise _BridgeError('RFB ServerInit 过长')
         if len(prefix) >= end:
-            return prefix[end:]  # Already sent, possibly including the first update.
+            width, height = struct.unpack_from('>HH', prefix, init)
+            return prefix[end:], width, height  # Already sent, possibly including the first update.
 
 
 async def _forward_first_update(reader: asyncio.StreamReader, send, prefix: bytearray) -> int:
@@ -240,7 +245,7 @@ async def cloud_login_vnc_ws(websocket: WebSocket, session_token: str):
     logger.info('VNC agent=%s connected port=%s', session.agent_id, session.vnc_port)
     encoded = subprotocol == 'base64'
     tasks = [asyncio.create_task(_pipe_ws_to_tcp(websocket, writer, session, encoded)),
-             asyncio.create_task(_pipe_tcp_to_ws(reader, websocket, session, encoded))]
+             asyncio.create_task(_pipe_tcp_to_ws(reader, writer, websocket, session, encoded))]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
