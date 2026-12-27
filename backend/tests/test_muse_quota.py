@@ -133,10 +133,10 @@ def test_subscription_reference_ranking(length):
              createServerReference("{'e'*40}",x,"getProfile");'''
     scores = subscription._subscription_references(js)
     assert max(scores, key=scores.get) == correct
-    assert 'd'*42 not in scores and 'e'*40 not in scores
-    assert subscription._subscription_references(
-        f'createServerReference("{"a"*40}");const getSubscription=createServerReference("{correct}")'
-    ) == {correct: 3}
+    assert 'd'*42 not in scores and scores.get('e'*40, 0) < scores[correct]
+    ranked = subscription._subscription_references(
+        f'createServerReference("{"a"*40}");const getSubscription=createServerReference("{correct}")')
+    assert ranked[correct] == 13
 
 
 @pytest.mark.parametrize('found', [True, False])

@@ -283,7 +283,7 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
             spawn("openbox", [openbox], env)
             time.sleep(0.2)
         p_vnc = spawn("x11vnc", [x11vnc, "-display", f":{display_num}", "-rfbport", str(vnc_port),
-             "-nopw", "-localhost", "-forever", "-shared", "-xkb", "-repeat",
+             "-nopw", "-localhost", "-listen", "127.0.0.1", "-forever", "-shared", "-xkb", "-repeat",
              "-noxdamage", "-wait", "10", "-defer", "10"], env)
         _wait_ready(p_vnc, "x11vnc", lambda: _vnc_ready(vnc_port), log_path, timeout=15)
         chrome_args = [

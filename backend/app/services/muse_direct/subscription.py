@@ -43,22 +43,22 @@ def _chunk_urls(html: str) -> list[str]:
 
 
 def _subscription_references(js: str) -> dict[str, int]:
-    """Rank only relevant references; never try arbitrary authenticated actions."""
-    matches = list(_REFERENCE.finditer(js))
+    """Rank action-id shaped strings near subscription keywords.
+
+    Turbopack/immutable chunks may not contain createServerReference calls,
+    so accept any quoted 40/42-char hex id with keyword context nearby.
+    """
     scores = {}
-    for i, match in enumerate(matches):
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(js)
-        # A development build can name the variable before the reference;
-        # minified builds usually keep the action name in the argument list.
-        assignment = re.search(r'(\w+)\s*=\s*(?:\(0,\s*)?(?:\w+\.)?$', js[max(0, match.start() - 90):match.start()])
-        context = js[match.end():min(end, match.end() + 320)]
-        context = re.sub(r'\w+\s*=\s*(?:\(0,\s*)?(?:\w+\.)?$', '', context)
-        if assignment:
-            context = assignment[1] + ' ' + context
-        if re.search(r'(cancel|delete|update|change|create|set|buy|reset)\w*(subscription|usage|quota)', context, re.I):
+    for match in re.finditer(r'["\']([a-fA-F0-9]{40}(?:[a-fA-F0-9]{2})?)["\']', js):
+        context = js[max(0, match.start() - 320):match.end() + 320]
+        near = js[max(0, match.start() - 80):match.end() + 80]
+        if re.search(r'(cancel|delete|update|change|create|set|buy|reset)\w*(subscription|usage|quota)', near, re.I):
             continue
+        near120 = js[max(0, match.start() - 120):match.end() + 120]
         for score, pattern in enumerate((r'usage|quota', r'subscription', r'(get|fetch)\w*subscription', r'includeAgreement'), 1):
-            if re.search(pattern, context, re.I):
+            if re.search(pattern, near120, re.I):
+                scores[match[1]] = max(scores.get(match[1], 0), score + 10)
+            elif re.search(pattern, context, re.I):
                 scores[match[1]] = max(scores.get(match[1], 0), score)
     return scores
 
@@ -67,6 +67,7 @@ def _discover_candidates(cookies: dict | None = None) -> list[str]:
     headers = {k: v for k, v in _subscription_headers().items() if k.startswith(('sec-ch-', 'Accept-Language', 'Referer', 'User-Agent'))}
     deadline = time.monotonic() + 25
     scores = {}
+    fetched = 0
     try:
         # Authenticated shell: the subscription chunk is usually lazy-loaded
         # after login and absent from the anonymous landing page.
@@ -76,7 +77,6 @@ def _discover_candidates(cookies: dict | None = None) -> list[str]:
                 return []
             queue = _chunk_urls(page.text)
             seen = set(queue)
-            fetched = 0
             while queue and fetched < 64 and time.monotonic() < deadline:
                 url = queue.pop(0)
                 fetched += 1
@@ -97,8 +97,8 @@ def _discover_candidates(cookies: dict | None = None) -> list[str]:
     except (httpx.HTTPError, ValueError):
         return []
     ranked = sorted(scores.items(), key=lambda kv: -kv[1])
-    logger.warning('Muse quota action discovery: %d candidate(s), top scores %s',
-                   len(ranked), [score for _, score in ranked[:8]])
+    logger.warning('Muse quota action discovery: fetched %d chunk(s), %d candidate(s), top scores %s',
+                   fetched, len(ranked), [score for _, score in ranked[:8]])
     return [key for key, _ in ranked]
 
 
