@@ -190,23 +190,26 @@ def _capture_stderr(proc: subprocess.Popen, name: str, path: str) -> None:
     threading.Thread(target=drain, daemon=True).start()
 
 
-def _wait_ready(proc: subprocess.Popen, name: str, ready, log_path: str, timeout: float = 5.0,
-                *, advisory: bool = False) -> None:
+def _check_running(proc: subprocess.Popen, name: str, log_path: str) -> None:
+    code = proc.poll()
+    if code is None:
+        return
+    deadline = time.monotonic() + 0.2
+    while time.monotonic() < deadline:
+        tail = _stderr_tail(name, log_path)
+        if tail != "暂无输出":
+            break
+        time.sleep(0.01)
+    else:
+        tail = _stderr_tail(name, log_path)
+    raise RuntimeError(f"{name} 已退出，退出码 {code}；stderr 尾部：{tail}")
+
+
+def _wait_ready(proc: subprocess.Popen, name: str, ready, log_path: str, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while True:
-        code = proc.poll()
-        if code is not None:
-            deadline = time.monotonic() + 0.2
-            while time.monotonic() < deadline:
-                tail = _stderr_tail(name, log_path)
-                if tail != "暂无输出":
-                    break
-                time.sleep(0.01)
-            raise RuntimeError(f"{name} 已退出，退出码 {code}；stderr 尾部：{_stderr_tail(name, log_path)}")
+        _check_running(proc, name, log_path)
         if time.monotonic() >= deadline:
-            if advisory:
-                logger.warning('%s pid=%s still alive; deferring readiness to WS bridge', name, proc.pid)
-                return
             raise RuntimeError(f"{name} 启动超时，未就绪；stderr 尾部：{_stderr_tail(name, log_path)}")
         if ready() and proc.poll() is None:
             return
@@ -234,9 +237,6 @@ def _stderr_tail(name: str, log_path: str) -> str:
         return "日志文件不可读"
 
 
-RFB_VERSION = re.compile(rb'RFB [0-9]{3}\.[0-9]{3}\n')
-
-
 def _x_ready(path: Path) -> bool:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -245,29 +245,6 @@ def _x_ready(path: Path) -> bool:
             return True
     except OSError:
         return False
-
-
-def _vnc_ready(port: int) -> bool:
-    stage = 'connect'
-    banner = b''
-    try:
-        with socket.create_connection(('127.0.0.1', port), timeout=0.4) as sock:
-            stage = 'recv'
-            deadline = time.monotonic() + 0.5
-            while len(banner) < 12:
-                sock.settimeout(max(0.001, deadline - time.monotonic()))
-                part = sock.recv(12 - len(banner))
-                if not part:
-                    break
-                banner += part
-    except OSError as error:
-        logger.warning('x11vnc probe 127.0.0.1:%d %s=%s errno=%s bytes=%d',
-                       port, stage, type(error).__name__, error.errno, len(banner))
-        return False
-    valid = bool(RFB_VERSION.fullmatch(banner))
-    logger.log(logging.INFO if valid else logging.WARNING, 'x11vnc probe 127.0.0.1:%d banner=%r bytes=%d',
-               port, banner if valid else ('EOF' if not banner else '[invalid]'), len(banner))
-    return valid
 
 
 def _cdp_ready(port: int) -> bool:
@@ -325,7 +302,9 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
              "-noxdamage", "-wait", "10", "-defer", "10"], env)
         logger.info('x11vnc agent=%d pid=%d display=:%d requested listen=127.0.0.1:%d',
                     agent_id, p_vnc.pid, display_num, vnc_port)
-        _wait_ready(p_vnc, "x11vnc", lambda: _vnc_ready(vnc_port), log_path, timeout=2, advisory=True)
+        # Leave the first RFB handshake to the bridge; short-lived probes can
+        # queue incomplete clients while x11vnc is still initializing.
+        _check_running(p_vnc, "x11vnc", log_path)
         chrome_args = [
             chromium, f"--user-data-dir={pdir}", f"--remote-debugging-port={cdp_port}",
             "--remote-debugging-address=127.0.0.1", "--no-sandbox", "--disable-dev-shm-usage",
@@ -337,6 +316,7 @@ def _spawn_browser_stack(display_num: int, vnc_port: int, cdp_port: int, agent_i
         chrome_args.append(start_url)
         p_chrome = spawn("Chromium", chrome_args, env)
         _wait_ready(p_chrome, "Chromium CDP", lambda: _cdp_ready(cdp_port), log_path, timeout=12)
+        _check_running(p_vnc, "x11vnc", log_path)
         return procs
     except Exception:
         for proc in reversed(procs):

@@ -4,42 +4,19 @@ import asyncio
 import logging
 import os
 import time
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
-from fastapi import WebSocketDisconnect
+from starlette.websockets import WebSocket
 
 from app.routes import cloud_login
 from app.services import cloud_login_service
 
 
-def test_vnc_probe_distinguishes_connection_and_fragmented_banner(monkeypatch, caplog):
-    caplog.set_level(logging.INFO)
-    sock = MagicMock()
-    sock.__enter__.return_value = sock
-    sock.recv.side_effect = [TimeoutError(), b'RFB ', b'003.008\n']
-    connect = Mock(side_effect=[ConnectionRefusedError(), sock, sock])
-    monkeypatch.setattr(cloud_login_service.socket, 'create_connection', connect)
-    assert not cloud_login_service._vnc_ready(5927)
-    assert not cloud_login_service._vnc_ready(5927)
-    assert cloud_login_service._vnc_ready(5927)
-    assert all(call.args[0] == ('127.0.0.1', 5927) for call in connect.call_args_list)
-    assert 'connect=ConnectionRefusedError' in caplog.text
-    assert 'recv=TimeoutError' in caplog.text and 'RFB 003.008' in caplog.text
-
-
-def test_vnc_timeout_only_fails_on_confirmed_exit(monkeypatch, caplog):
-    proc = Mock(pid=17)
-    proc.poll.return_value = None
-    monkeypatch.setattr(cloud_login_service, '_stderr_tail', lambda *_: 'test')
-    wait = cloud_login_service._wait_ready
-    wait(proc, 'x11vnc', lambda: False, 'unused', timeout=0, advisory=True)
-    assert 'WS bridge' in caplog.text
+def test_cdp_readiness_is_still_required():
+    proc = Mock(poll=Mock(return_value=None))
     with pytest.raises(RuntimeError, match='启动超时'):
-        wait(proc, 'Chromium CDP', lambda: False, 'unused', timeout=0)
-    proc.poll.return_value = 1
-    with pytest.raises(RuntimeError, match='退出码 1'):
-        wait(proc, 'x11vnc', lambda: False, 'unused', timeout=0, advisory=True)
+        cloud_login_service._wait_ready(proc, 'Chromium CDP', lambda: False, 'unused', timeout=0)
 
 
 def test_x_socket_must_accept_connections(monkeypatch, tmp_path):
@@ -51,7 +28,7 @@ def test_x_socket_must_accept_connections(monkeypatch, tmp_path):
     assert cloud_login_service._x_ready(tmp_path)
 
 
-def test_spawn_uses_selected_port_and_continues_after_silent_vnc(monkeypatch, tmp_path, caplog):
+def test_spawn_leaves_first_vnc_connection_to_bridge(monkeypatch, tmp_path, caplog):
     service = cloud_login_service
     monkeypatch.setattr(service, 'find_chromium_binary', lambda: 'chrome')
     monkeypatch.setattr(service.shutil, 'which', lambda name: name if name != 'openbox' else None)
@@ -61,10 +38,8 @@ def test_spawn_uses_selected_port_and_continues_after_silent_vnc(monkeypatch, tm
     monkeypatch.setattr(service, '_capture_stderr', Mock())
     monkeypatch.setattr(service, '_x_ready', lambda _: True)
     monkeypatch.setattr(service, '_cdp_ready', lambda _: True)
-    probe = Mock(return_value=False)
-    monkeypatch.setattr(service, '_vnc_ready', probe)
-    clock = Mock(monotonic=Mock(side_effect=range(20)))
-    monkeypatch.setattr(service, 'time', clock)
+    probe = Mock(side_effect=AssertionError('unexpected startup probe'))
+    monkeypatch.setattr(service.socket, 'create_connection', probe)
     spawn = Mock(side_effect=lambda args, **kw: Mock(args=args, pid=17, poll=Mock(return_value=None)))
     monkeypatch.setattr(service.subprocess, 'Popen', spawn)
     caplog.set_level(logging.INFO)
@@ -72,9 +47,19 @@ def test_spawn_uses_selected_port_and_continues_after_silent_vnc(monkeypatch, tm
     assert vnc.args[vnc.args.index('-rfbport') + 1] == '5927'
     assert vnc.args[vnc.args.index('-listen') + 1] == '127.0.0.1'
     assert '-no6' in vnc.args and '-nolookup' in vnc.args
-    probe.assert_called_once_with(5927)
+    assert vnc.args[vnc.args.index('-allow') + 1] == '127.0.0.1'
+    assert vnc.args[vnc.args.index('-display') + 1] == spawn.call_args_list[1].kwargs['env']['DISPLAY'] == ':90'
+    probe.assert_not_called()
     assert 'requested listen=127.0.0.1:5927' in caplog.text
     assert chrome.args[0] == 'chrome' and not vnc.terminate.called
+
+    # x11vnc may exit while Chromium is starting, after the initial poll.
+    vnc.poll.side_effect = [None, 7, 7]
+    spawn.side_effect = [Mock(poll=Mock(return_value=None)), vnc, chrome]
+    monkeypatch.setattr(service, '_stderr_tail', lambda *_: 'display unavailable')
+    with pytest.raises(RuntimeError, match='x11vnc.*退出码 7.*display unavailable'):
+        service._spawn_browser_stack(90, 5927, 9222, 2, '')
+    chrome.terminate.assert_called_once()
 
 
 def test_startup_failure_names_process_and_exit_code(monkeypatch):
@@ -128,7 +113,7 @@ def test_chromium_cdp_tail_uses_actual_tag_and_redacts(tmp_path):
     assert 'DevTools' in tail and 'private' not in tail
 
 
-def test_bridge_binary_handshake_and_status(monkeypatch, caplog):
+def test_bridge_rfb_server_sends_banner_and_first_frame(monkeypatch, caplog):
     session = cloud_login_service.CloudLoginSession('private-token', 2, 'mock', 90, 5910, 9222)
     monkeypatch.setitem(cloud_login_service._by_token, session.token, session)
     monkeypatch.setitem(cloud_login_service._by_agent, 2, session)
@@ -136,38 +121,86 @@ def test_bridge_binary_handshake_and_status(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
 
     async def run():
-        reader = asyncio.StreamReader()
-        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
-        connect = AsyncMock(return_value=(reader, writer))
-        monkeypatch.setattr(asyncio, 'open_connection', connect)
-        ws = AsyncMock(headers={'sec-websocket-protocol': 'base64, binary'})
         version = b'RFB 003.008\n'
-        init = b'\x01\x01' + bytes(4) + bytes(24) + b'\x03' + bytes(7)
-        frame = b'\x00\x00\x00\x01\xff\x80'
-        reader.feed_data(version[:5])
-        reader.feed_data(version[5:] + init + frame)
-        client = version + b'\x01\x01\x00\xff'
+        security = b'\x01\x01'
+        server_init = bytes(20) + (4).to_bytes(4, 'big') + b'mock'
+        frame = b'\x00\x00\x00\x00'
+        reader = asyncio.StreamReader()
+        reader.feed_data(version[:4])
+        asyncio.get_running_loop().call_later(0.01, reader.feed_data, version[4:])
 
-        async def receive():
-            if not writer.write.called:
-                return client
-            while session.bridge_stage != 'first_frame':
-                await asyncio.sleep(0)
-            raise WebSocketDisconnect(1006)
+        class FakeRfbWriter:
+            def __init__(self):
+                self.writes = []
+                self.closed = False
 
-        ws.receive_bytes.side_effect = receive
+            def write(self, data):
+                self.writes.append(data)
+                if data == version:
+                    reader.feed_data(security)
+                elif data == b'\x01':
+                    reader.feed_data(bytes(4) + server_init[:11])
+                    reader.feed_data(server_init[11:] + frame)
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+            async def wait_closed(self):
+                pass
+
+        fake_writer = FakeRfbWriter()
+
+        async def open_fake_rfb(*args):
+            assert args == ('127.0.0.1', session.vnc_port)
+            return reader, fake_writer
+
+        monkeypatch.setattr(asyncio, 'open_connection', open_fake_rfb)
+        client_messages = asyncio.Queue()
+        client_messages.put_nowait({'type': 'websocket.connect'})
+        sent = []
+
+        async def receive_asgi():
+            return await client_messages.get()
+
+        async def send_asgi(message):
+            sent.append(message)
+            if message['type'] == 'websocket.send' and message.get('bytes') == version:
+                await client_messages.put({'type': 'websocket.receive', 'bytes': version})
+            elif message['type'] == 'websocket.send' and message.get('bytes') == security:
+                await client_messages.put({'type': 'websocket.receive', 'bytes': b'\x01'})
+            elif message['type'] == 'websocket.send' and frame in message.get('bytes', b''):
+                async def disconnect_after_stage():
+                    while session.bridge_stage != 'first_frame':
+                        await asyncio.sleep(0)
+                    await client_messages.put({'type': 'websocket.disconnect', 'code': 1000})
+
+                asyncio.create_task(disconnect_after_stage())
+
+        scope = {
+            'type': 'websocket', 'asgi': {'version': '3.0', 'spec_version': '2.3'},
+            'http_version': '1.1', 'scheme': 'ws', 'path': '/api/cloud-login/ws/private-token',
+            'raw_path': b'/api/cloud-login/ws/private-token', 'query_string': b'',
+            'headers': [(b'sec-websocket-protocol', b'raw')], 'client': ('127.0.0.1', 12345),
+            'server': ('127.0.0.1', 80), 'subprotocols': ['raw'], 'state': {},
+            'app': None, 'path_params': {'session_token': session.token},
+        }
+        ws = WebSocket(scope, receive_asgi, send_asgi)
         await asyncio.wait_for(cloud_login.cloud_login_vnc_ws(ws, session.token), 2)
-        connect.assert_awaited_once_with('127.0.0.1', 5910)
-        ws.accept.assert_awaited_once_with(subprotocol='binary')
-        assert b''.join(call.args[0] for call in ws.send_bytes.await_args_list) == version + init + frame
-        writer.write.assert_called_once_with(client)
-        writer.close.assert_called_once()
+        assert fake_writer.writes == [version, b'\x01']
+        assert fake_writer.closed
+        forwarded = b''.join(message.get('bytes', b'') for message in sent if message['type'] == 'websocket.send')
+        assert forwarded == version + security + bytes(4) + server_init + frame
+        assert any(message['type'] == 'websocket.accept' for message in sent)
 
     asyncio.run(run())
     status = cloud_login.cloud_login_status(2)['data']
-    assert status['active'] and status['bridge_stage'] == 'error'
-    assert 'first_frame' in status['error'] and 'WebSocketDisconnect' in status['error']
-    assert 'RFB 003.008' in caplog.text and 'private-token' not in caplog.text
+    assert status['active'] and status['bridge_stage'] == 'waiting_vnc'
+    assert 'RFB 003.008' in caplog.text and 'banner bytes=' in caplog.text
+    assert 'RFB ServerInit' in caplog.text and 'first_frame bytes=4' in caplog.text
+    assert 'client first type=bytes' in caplog.text and 'private-token' not in caplog.text
     session.status, session.message = 'failed', 'CDP timeout'
     assert cloud_login.cloud_login_status(2)['data']['error'] == 'CDP timeout'
 
@@ -178,22 +211,12 @@ def test_cloud_access_log_redaction():
     assert 'private' not in record.getMessage()
 
 
-def test_missing_ws_and_silent_rfb_are_distinct(monkeypatch):
+def test_missing_ws_deadline_is_distinct_from_bridge_errors(monkeypatch):
     session = cloud_login_service.CloudLoginSession('mock', 2, 'mock', 90, 5910, 9222)
     session.ws_deadline = time.monotonic() - 1
     monkeypatch.setitem(cloud_login_service._by_token, session.token, session)
     monkeypatch.setattr(cloud_login_service, 'has_profile', lambda _: False)
     assert '未收到' in cloud_login_service._session_dict(session, 2)['error']
 
-    async def run():
-        writer = Mock(wait_closed=AsyncMock())
-        monkeypatch.setattr(asyncio, 'open_connection', AsyncMock(return_value=(asyncio.StreamReader(), writer)))
-        monkeypatch.setattr(asyncio, 'wait', AsyncMock(return_value=(set(), set())))
-        ws = AsyncMock(headers={})
-        await cloud_login.cloud_login_vnc_ws(ws, 'mock')
-        ws.accept.assert_awaited_once_with(subprotocol=None)
-        writer.close.assert_called_once()
-
-    asyncio.run(run())
     status = cloud_login_service._session_dict(session, 2)
-    assert status['bridge_stage'] == 'error' and '首帧超时' in status['error']
+    assert status['bridge_stage'] == 'error' and '未收到' in status['error']

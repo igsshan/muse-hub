@@ -17,6 +17,15 @@ from app.services import cloud_login_cdp, cloud_login_service
 
 router = APIRouter(tags=["cloud-login"])
 logger = logging.getLogger("muse.cloud_login.ws")
+RFB_BANNER_TIMEOUT = 30
+RFB_HANDSHAKE_TIMEOUT = 20
+RFB_FRAME_TIMEOUT = 30
+RFB_PREFIX_LIMIT = 1024 * 1024
+RFB_VERSION = re.compile(rb'RFB [0-9]{3}\.[0-9]{3}\n')
+
+
+class _BridgeError(Exception):
+    """A bounded diagnostic safe to send as a WS close reason."""
 
 
 def _redact_cloud_path(record: logging.LogRecord) -> bool:
@@ -81,65 +90,114 @@ async def _pipe_ws_to_tcp(websocket: WebSocket, writer: asyncio.StreamWriter,
                           session: cloud_login_service.CloudLoginSession, encoded: bool) -> None:
     first = True
     while True:
-        if encoded:
-            data = base64.b64decode(await websocket.receive_text(), validate=True)
-        else:
-            data = await websocket.receive_bytes()
-        writer.write(data)
-        await writer.drain()
+        message = await websocket.receive()
+        if message['type'] == 'websocket.disconnect':
+            raise WebSocketDisconnect(message['code'])
+        binary = message.get('bytes') is not None
+        payload = message['bytes'] if binary else message['text']
         if first:
-            logger.info('VNC agent=%s client first bytes=%s', session.agent_id, len(data))
+            logger.info('VNC agent=%s client first type=%s length=%d', session.agent_id,
+                        'bytes' if binary else 'text', len(payload))
             first = False
+        if encoded:
+            if binary:
+                raise _BridgeError('base64 需要文本帧')
+            try:
+                payload = base64.b64decode(payload, validate=True)
+            except ValueError as exc:
+                raise _BridgeError('无效 base64 帧') from exc
+        elif not binary:
+            raise _BridgeError('RFB 需要二进制帧，收到文本帧')
+        writer.write(payload)
+        await writer.drain()
 
 
 async def _pipe_tcp_to_ws(reader: asyncio.StreamReader, websocket: WebSocket,
                           session: cloud_login_service.CloudLoginSession, encoded: bool) -> None:
-    async def send(chunk):
+    async def send(chunk: bytes) -> None:
         if encoded:
             await websocket.send_text(base64.b64encode(chunk).decode('ascii'))
         else:
             await websocket.send_bytes(chunk)
 
-    version = await reader.readexactly(12)
-    if not cloud_login_service.RFB_VERSION.fullmatch(version):
-        raise ValueError('invalid RFB version')
-    await send(version)
-    logger.info('VNC agent=%s server=%s bytes=%s', session.agent_id, version.decode().strip(), len(version))
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    version = b''
+    logger.info('VNC agent=%s waiting RFB first byte timeout=%ss', session.agent_id, RFB_BANNER_TIMEOUT)
+    try:
+        async with asyncio.timeout(RFB_BANNER_TIMEOUT):
+            while len(version) < 12:
+                part = await reader.read(12 - len(version))
+                if not part:
+                    raise _BridgeError(f'RFB banner EOF ({len(version)}/12)')
+                version += part
+                logger.info('VNC agent=%s banner bytes=%d/12 prefix=%r elapsed=%.3fs',
+                            session.agent_id, len(version), version, loop.time() - started)
+    except TimeoutError as exc:
+        raise _BridgeError(f'RFB banner 超时 ({len(version)}/12)') from exc
+    if not RFB_VERSION.fullmatch(version):
+        raise _BridgeError('无效 RFB banner')
 
-    # Observe the RFB 3.8 / None exchange used by x11vnc -nopw. Forward
-    # every chunk unchanged, including fragmented or coalesced handshakes.
+    phase = '发送 RFB banner 到 WS'
+    try:
+        async with asyncio.timeout(RFB_HANDSHAKE_TIMEOUT):
+            await send(version)
+            logger.info('VNC agent=%s server=%s bytes=%s', session.agent_id, version.decode().strip(), len(version))
+            phase = '等待 RFB ServerInit'
+            pending = await _forward_server_init(reader, send)
+            logger.info('VNC agent=%s RFB ServerInit elapsed=%.3fs', session.agent_id, loop.time() - started)
+        phase = 'RFB 首帧'
+        async with asyncio.timeout(RFB_FRAME_TIMEOUT):
+            size = await _forward_first_update(reader, send, pending)
+    except TimeoutError as exc:
+        raise _BridgeError(f'{phase}超时') from exc
+    session.bridge_stage = 'first_frame'
+    logger.info('VNC agent=%s first_frame bytes=%d elapsed=%.3fs', session.agent_id, size, loop.time() - started)
+    while chunk := await reader.read(65536):
+        await send(chunk)
+    raise EOFError
+
+
+async def _forward_server_init(reader: asyncio.StreamReader, send) -> bytearray:
+    # RFB 3.8 / None (-nopw): SecurityTypes, SecurityResult, ServerInit.
+    # Forward each fragment immediately so the client can answer each step.
     prefix = bytearray()
-    offset = None
     while True:
         chunk = await reader.read(65536)
         if not chunk:
-            raise EOFError
+            raise _BridgeError('RFB ServerInit 前 EOF')
         await send(chunk)
-        if prefix is None:
-            continue
         prefix.extend(chunk)
-        if offset is None:
-            # SecurityTypes, SecurityResult, ServerInit (24 bytes + desktop name).
-            init = 1 + prefix[0] + 4
-            if len(prefix) < init + 24:
-                continue
-            offset = init + 24 + int.from_bytes(prefix[init + 20:init + 24], 'big')
-            logger.info('VNC agent=%s RFB ServerInit', session.agent_id)
+        init = 1 + prefix[0] + 4
+        if len(prefix) < init + 24:
+            continue
+        end = init + 24 + int.from_bytes(prefix[init + 20:init + 24], 'big')
+        if end > RFB_PREFIX_LIMIT:
+            raise _BridgeError('RFB ServerInit 过长')
+        if len(prefix) >= end:
+            return prefix[end:]  # Already sent, possibly including the first update.
+
+
+async def _forward_first_update(reader: asyncio.StreamReader, send, prefix: bytearray) -> int:
+    offset = 0
+    while True:
         while len(prefix) >= offset + 4:
             kind = prefix[offset]
-            if kind == 0:  # FramebufferUpdate
-                logger.info('VNC agent=%s first_frame bytes=%s', session.agent_id, len(prefix) - offset)
-                session.bridge_stage = 'first_frame'
-                prefix = None
-                break
-            if kind == 2:  # Bell
+            if kind == 0:  # FramebufferUpdate, including a valid empty update.
+                return len(prefix) - offset
+            elif kind == 2:  # Bell
                 offset += 1
             elif kind == 3 and len(prefix) >= offset + 8:  # ServerCutText
                 offset += 8 + abs(int.from_bytes(prefix[offset + 4:offset + 8], 'big', signed=True))
             else:
                 break
-        if prefix is not None and len(prefix) > 1024 * 1024:
-            raise ValueError('invalid RFB handshake')
+        if len(prefix) > RFB_PREFIX_LIMIT:
+            raise _BridgeError('RFB 首帧前数据过长')
+        chunk = await reader.read(65536)
+        if not chunk:
+            raise _BridgeError('RFB 首帧前 EOF')
+        await send(chunk)
+        prefix.extend(chunk)
 
 
 @router.websocket("/api/cloud-login/ws/{session_token}")
@@ -158,7 +216,8 @@ async def cloud_login_vnc_ws(websocket: WebSocket, session_token: str):
     logger.info('VNC agent=%s waiting_vnc port=%s protocol=%s', session.agent_id, session.vnc_port, subprotocol or 'raw')
     reader = writer = None
     last_error = None
-    for _ in range(15):
+    # Include the startup grace previously spent probing x11vnc before WS.
+    for _ in range(24):
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", session.vnc_port), 1)
             break
@@ -183,11 +242,7 @@ async def cloud_login_vnc_ws(websocket: WebSocket, session_token: str):
     tasks = [asyncio.create_task(_pipe_ws_to_tcp(websocket, writer, session, encoded)),
              asyncio.create_task(_pipe_tcp_to_ws(reader, websocket, session, encoded))]
     try:
-        done, _ = await asyncio.wait(tasks, timeout=12, return_when=asyncio.FIRST_COMPLETED)
-        if not done:
-            if session.bridge_stage != 'first_frame':
-                raise TimeoutError
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     except Exception as error:
@@ -195,7 +250,7 @@ async def cloud_login_vnc_ws(websocket: WebSocket, session_token: str):
         if isinstance(error, WebSocketDisconnect) and error.code in (1000, 1001) and stage == 'first_frame':
             session.bridge_stage = 'waiting_vnc'
             return
-        detail = 'RFB 握手或首帧超时' if isinstance(error, TimeoutError) else type(error).__name__
+        detail = str(error) if isinstance(error, _BridgeError) else type(error).__name__
         reason = f'VNC 画面连接失败（{stage}，端口 {session.vnc_port}）：{detail}'
         session.bridge_stage, session.bridge_error = 'error', reason
         logger.warning('VNC agent=%s %s', session.agent_id, reason)
