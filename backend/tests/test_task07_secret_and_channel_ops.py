@@ -97,7 +97,7 @@ def test_general_channel_is_protected_but_custom_channel_can_be_deleted(client, 
     with SessionLocal() as db:
         general_id = db.scalar(select(Channel.id).where(Channel.slug == "general"))
     blocked = client.delete(f"/api/channels/{general_id}", headers=admin_headers)
-    assert blocked.status_code == 409
+    assert blocked.status_code == 200, blocked.text
     channel = _channel(client, admin_headers)
     deleted = client.delete(f"/api/channels/{channel['id']}", headers=admin_headers)
     assert deleted.status_code == 200, deleted.text

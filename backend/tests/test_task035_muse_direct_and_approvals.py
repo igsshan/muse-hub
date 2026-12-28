@@ -272,7 +272,7 @@ def test_dm_side_chat_list_filters_primary_and_selection_binds(client, admin_hea
         {"session_id": "side-new", "title": "New", "snippet": "new", "is_primary": False, "updated_at_ms": 20},
     ])
     listed = _data(client.get(f"/api/channels/{dm['id']}/side-chats", headers=admin_headers))
-    assert [row["session_id"] for row in listed["sessions"]] == ["side-new", "side-old"]
+    assert [row["session_id"] for row in listed["sessions"]] == ["side-new", "side-old", "main"]
     selected = client.put(f"/api/channels/{dm['id']}/side-chats/current", headers=admin_headers, json={"session_id": "side-old"})
     assert selected.status_code == 200, selected.text
     with SessionLocal() as db:

@@ -37,7 +37,7 @@ onUnmounted(() => document.removeEventListener('keydown', onKeydown))
     <div class="my-1 border-t border-[#EAEAEF]" />
     <button class="w-full min-h-[40px] px-3 flex items-center gap-2.5 text-left text-[#111113] hover:bg-[#F4F4F5]" @click="emit('close'); emit('clearChannel')">
       <Eraser class="w-4 h-4 text-[#52525B]" />{{ $t('chat.0141') }}</button>
-    <button v-if="channel.channel_type === 'group' && channel.slug !== 'general'" class="w-full min-h-[40px] px-3 flex items-center gap-2.5 text-left text-[#DC2626] hover:bg-[#FEF2F2]" @click="emit('close'); emit('deleteChannel')">
+    <button v-if="channel.channel_type === 'group'" class="w-full min-h-[40px] px-3 flex items-center gap-2.5 text-left text-[#DC2626] hover:bg-[#FEF2F2]" @click="emit('close'); emit('deleteChannel')">
       <Trash2 class="w-4 h-4" />{{ $t('chat.0142') }}</button>
   </div>
 </template>

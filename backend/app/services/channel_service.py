@@ -273,8 +273,6 @@ def update_member_auto_reply(db: Session, channel_id: int, agent_id: int, auto_r
 def delete_channel(db: Session, channel_id: int) -> None:
     """Delete a custom channel and let database cascades clean all related rows."""
     channel = get_channel(db, channel_id)
-    if channel.slug == "general":
-        raise ConflictError("默认频道 #general 禁止删除")
     db.delete(channel)
     db.commit()
 

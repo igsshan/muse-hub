@@ -199,8 +199,10 @@ def list_messages(
 def list_dm_side_chats(channel_id: int, db: Session = Depends(get_db)) -> dict:
     """List non-primary Muse sessions for a direct-message channel."""
     _channel, agent, member = _dm_agent_and_member(db, channel_id)
-    sessions = [row for row in muse_direct_client.list_meta_sessions(agent) if not row.get("is_primary")]
+    rows = muse_direct_client.list_meta_sessions(agent)
+    sessions = [row for row in rows if not row.get("is_primary")]
     sessions.sort(key=lambda row: row.get("updated_at_ms", 0), reverse=True)
+    sessions.extend(row for row in rows if row.get("is_primary"))  # 主聊天固定最后
     return {"data": {"sessions": sessions, "session_id": member.meta_session_id}}
 
 
@@ -221,7 +223,7 @@ def select_dm_side_chat(channel_id: int, payload: SideChatSelect, db: Session = 
     """Bind one existing non-primary Muse session to this DM."""
     _channel, agent, member = _dm_agent_and_member(db, channel_id)
     sessions = muse_direct_client.list_meta_sessions(agent)
-    selected = next((row for row in sessions if row.get("session_id") == payload.session_id and not row.get("is_primary")), None)
+    selected = next((row for row in sessions if row.get("session_id") == payload.session_id), None)
     if selected is None:
         raise NotFoundError("旁聊不存在或已不可用")
     member.meta_session_id = payload.session_id
@@ -234,7 +236,7 @@ def get_dm_side_chat_history(channel_id: int, session_id: str, db: Session = Dep
     """Read and map native Muse events for one side chat without storing transcript rows."""
     _channel, agent, _member = _dm_agent_and_member(db, channel_id)
     sessions = muse_direct_client.list_meta_sessions(agent)
-    if not any(row.get("session_id") == session_id and not row.get("is_primary") for row in sessions):
+    if not any(row.get("session_id") == session_id for row in sessions):
         raise NotFoundError("旁聊不存在或已不可用")
     events = sorted(muse_direct_client.list_chat_events(agent, session_id=session_id, limit=200), key=lambda event: int(event.get("seq") or 0))
     messages = [message for event in events if (message := _side_chat_message(event, agent, channel_id, session_id)) is not None]
