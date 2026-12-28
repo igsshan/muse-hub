@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -34,6 +35,7 @@ SUBSCRIBE_TOPICS = {
     "tasks": "tasks.subscribe",
 }
 
+logger = logging.getLogger("muse.wake")
 _MAX_ID = 200
 _MAX_EMOJI = 16
 _MAX_TITLE = 80
@@ -172,6 +174,11 @@ def wake_agent_vm(agent, retry_count: int = 0) -> dict:
     if status_code in (401, 403):
         raise MuseAuthError("Muse 登录已失效，请更新 Cookie")
     vm_id = _text(session_payload.get("vm_id"))
+    logger.info(
+        "wake session status_code=%s keys=%s status=%s has_vm_id=%s",
+        status_code, sorted(session_payload.keys()),
+        _text(session_payload.get("status")), bool(vm_id),
+    )
     if not vm_id:
         return _wake_result("", "unavailable", False, True, "Muse 暂未返回虚拟机标识，可稍后重试")
     wake_status, wake_payload = _control_request(

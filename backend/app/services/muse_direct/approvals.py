@@ -113,7 +113,7 @@ def validate_credentials(agent) -> bool:
     control plane and retry a few times before giving up.
     """
     last_error: Exception | None = None
-    for attempt in range(4):
+    for attempt in range(10):
         try:
             with _session(agent, slot="validate", use_pool=False) as gateway:
                 gateway.call_json("egress.approvals", body={}, timeout=10)
@@ -125,7 +125,7 @@ def validate_credentials(agent) -> bool:
             from app.services.muse_direct.realtime_sessions import wake_agent_vm
 
             wake_agent_vm(agent, retry_count=attempt)
-            time.sleep(3)
+            time.sleep(6)
     raise last_error  # type: ignore[misc]
 
 
