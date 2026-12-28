@@ -407,3 +407,32 @@ def test_post_message_closes_running_run_not_newer_queued_run(client, admin_head
         assert r_running.status == "done"
         assert r_queued.status == "queued"
         assert m1["id"] != m2["id"]
+
+
+def test_validate_credentials_wakes_unavailable_vm(monkeypatch):
+    from app.services.muse_direct import approvals, realtime_sessions
+
+    calls = {"session": 0, "wake": 0}
+
+    class FakeGateway:
+        def call_json(self, *_args, **_kwargs):
+            return {}
+
+    class FakeSession:
+        def __enter__(self):
+            calls["session"] += 1
+            if calls["session"] < 3:
+                raise RuntimeError("VM unavailable ({'status': 'unavailable'})")
+            return FakeGateway()
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(approvals, "_session", lambda *_a, **_k: FakeSession())
+    monkeypatch.setattr(approvals.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        realtime_sessions, "wake_agent_vm",
+        lambda _agent, retry_count=0: calls.__setitem__("wake", calls["wake"] + 1),
+    )
+    assert approvals.validate_credentials(object()) is True
+    assert calls == {"session": 3, "wake": 2}

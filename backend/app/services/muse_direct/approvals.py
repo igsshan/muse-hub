@@ -107,10 +107,26 @@ def decide_approval(
         ) or {"ok": True}
 
 def validate_credentials(agent) -> bool:
-    """Open a fresh session and read approvals to prove the cookie/proxy work."""
-    with _session(agent, slot="validate", use_pool=False) as gateway:
-        gateway.call_json("egress.approvals", body={}, timeout=10)
-    return True
+    """Open a fresh session and read approvals to prove the cookie/proxy work.
+
+    A sleeping VM reports unavailable on first contact; wake it through the
+    control plane and retry a few times before giving up.
+    """
+    last_error: Exception | None = None
+    for attempt in range(4):
+        try:
+            with _session(agent, slot="validate", use_pool=False) as gateway:
+                gateway.call_json("egress.approvals", body={}, timeout=10)
+            return True
+        except Exception as error:  # noqa: BLE001 - re-raised after wake retries
+            last_error = error
+            if "unavailable" not in str(error).lower() and "暂时不可用" not in str(error):
+                raise
+            from app.services.muse_direct.realtime_sessions import wake_agent_vm
+
+            wake_agent_vm(agent, retry_count=attempt)
+            time.sleep(3)
+    raise last_error  # type: ignore[misc]
 
 
 __all__ = [
